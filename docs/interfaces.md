@@ -1,0 +1,248 @@
+# nvtune 用到的驱动接口
+
+本文列出 `nvtune` 调用的每一个 NVML / NVAPI 函数、私有函数 ID、结构体布局、结构体版本号，以及出处。凡是没有在目标机（RTX 5090 / 驱动 617.42）上验证过的内容，都在最后的“未确认”一节里列出，代码里也按“可能不成立”处理。
+
+- 代码位置：NVAPI 定义在 [src/win/nvapi_private.h](../src/win/nvapi_private.h)，NVML 定义在 [src/win/nvml_min.h](../src/win/nvml_min.h)，调用在 [src/win/real_backend.cpp](../src/win/real_backend.cpp)。
+- 结构体布局都有 `static_assert` 校验字节数和关键字段偏移，布局一改编译就会失败。
+- 两个 DLL 都在运行时用 `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` 加载，只从 `System32` 取，不搜 PATH 或当前目录。`main` 一开始就调用 `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`。只有在 System32 里找不到 `nvml.dll` 时，才回退到 `%ProgramW6432%\NVIDIA Corporation\NVSMI\nvml.dll`（老驱动的位置）。
+
+## 1. 参考项目核实结果
+
+检索日期：2026-12-04。“提交”指本文引用时的 HEAD。
+
+| 项目 | 存在 | 许可证 | 提交 | 对 Blackwell 的覆盖 | 本工具怎么用它 |
+|---|---|---|---|---|---|
+| [NVIDIA/nvapi](https://github.com/NVIDIA/nvapi)（NVAPI SDK 公开部分） | 是 | MIT（`License.txt`） | `51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e` | 只有公开 API，没有 V/F 曲线 | 公开函数 ID（`nvapi_interface.h`）、状态码、`MAKE_NVAPI_VERSION`（`nvapi_lite_common.h`） |
+| NVML 头文件，取自 [NVIDIA/go-nvml](https://github.com/NVIDIA/go-nvml) 的 `gen/nvml/nvml.h` | 是 | Apache-2.0（仓库）；`nvml.h` 原样来自 NVIDIA | `bf0799ebabf332cb33757486c3cbffeeeb26ac47` | 公开 API，`nvmlDeviceGetClockOffsets` 等对 Maxwell 及以后都适用 | 函数原型、结构体、常量（只重新声明了用到的那部分，构建不依赖 CUDA Toolkit） |
+| [NVIDIA/open-gpu-kernel-modules](https://github.com/NVIDIA/open-gpu-kernel-modules) | 是 | MIT / GPL-2.0 双许可（GitHub 显示 “Other”） | `f6913565e860631c94879f463d0f3e0a7e7da9e2` | 支持 Blackwell | 只作对照：`src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080clk.h` 等公开的 RM 控制头文件里**没有** VF point 相关控制（检索 `VF_POINT` 0 条命中），因此无法用它核对私有结构体 |
+| [falahati/NvAPIWrapper](https://github.com/falahati/NvAPIWrapper)（C#） | 是 | LGPL-3.0 | `2a41eb4d6b1bceff5dbb33a3b5ea70bd582214a7`（最后提交 2020-12） | 无（早于 Blackwell） | 私有函数 ID 的旧名字和结构体总字节数作为第三方印证；只用数字，不拷代码 |
+| [ilya-zlobintsev/LACT](https://github.com/ilya-zlobintsev/LACT)（Linux） | 是 | MIT | `0e88b69dad2557f797052f7268ab04265702607e` | 有：显式处理 Blackwell（如 Blackwell 热点寄存器），V/F 曲线通过 Linux 版 NVAPI（`libnvidia-api.so.1`）读写 | 私有函数的现代命名（`ClockClientClkVfPoints*`）、逐字段布局、Status V3、读写顺序、可编辑点判定 |
+| [aufkrawall/green-curve](https://github.com/aufkrawall/green-curve)（“Green Curve”，Windows + Linux） | 是 | MIT | `32271cc556f9346493bfcc5ea687eee951767a82` | 有：Windows x64 上用 Blackwell（RTX 5070、驱动 621.24）实机验证过曲线写入 | Windows 侧 Blackwell 的结构体大小 / 版本 / 偏移表、客户端锁表布局、实测记录（见“未确认”一节） |
+| [SHANAjam/rtx5090-xbar-control](https://github.com/SHANAjam/rtx5090-xbar-control)（“RTX5090 XBAR Control”） | 是 | MIT | `3db3a51b3af42e04dac5b247b313b05a43461f98` | RTX 5090 | 第一期不用（XBAR 属第二期） |
+| mVolt+ v0.50.13 | — | 闭源 | — | — | 只当功能规格和范围的参照，没有用它的任何代码 |
+
+三个独立项目（NvAPIWrapper、LACT、Green Curve）给出的私有函数 ID **完全一致**，结构体总字节数也一致（见第 3 节）。本工具只取用其中的事实（数字、大小、字段顺序），没有拷贝代码。
+
+## 2. NVML（`nvml.dll`，公开 API）
+
+出处：`nvml.h` @ go-nvml `bf0799e`（下文简称 nvml.h）。nvtune 调用的函数全部是驱动 R555 以前就有的接口（`nvmlDeviceGetClockOffsets` / `SetClockOffsets` 是其中最新的一对）。
+
+| 函数 | 读/写 | 用途 | 备注 |
+|---|---|---|---|
+| `nvmlInit_v2` / `nvmlShutdown` / `nvmlErrorString` | — | 初始化、关闭、错误文本 | |
+| `nvmlSystemGetDriverVersion` | 读 | 驱动版本 | 缓冲区 `NVML_SYSTEM_DRIVER_VERSION_BUFFER_SIZE` = 80 |
+| `nvmlDeviceGetCount_v2` / `nvmlDeviceGetHandleByIndex_v2` | 读 | 枚举设备 | |
+| `nvmlDeviceGetName` | 读 | 名称 | 缓冲区 96 |
+| `nvmlDeviceGetPciInfo_v3` | 读 | PCI ID、子系统 ID、总线号 | `nvmlPciInfo_t`，68 字节，见下 |
+| `nvmlDeviceGetVbiosVersion` | 读 | VBIOS 版本 | 缓冲区 32 |
+| `nvmlDeviceGetPowerManagementLimit` | 读 | 当前功耗墙（mW） | |
+| `nvmlDeviceGetPowerManagementDefaultLimit` | 读 | 默认功耗墙（mW），百分比的基准 | |
+| `nvmlDeviceGetPowerManagementLimitConstraints` | 读 | 允许范围（mW） | |
+| `nvmlDeviceGetEnforcedPowerLimit` | 读 | 实际生效的功耗墙（只展示） | 可选，缺失时不报错 |
+| **`nvmlDeviceSetPowerManagementLimit`** | **写** | 设功耗墙 | 需要管理员权限（nvml.h 注释 “Requires root/admin permissions”） |
+| `nvmlDeviceGetSupportedPerformanceStates` | 读 | 支持的 P-state 列表 | `size` 参数按**字节**传（nvml.h 原文），数组长度 `NVML_MAX_GPU_PERF_PSTATES` = 16 |
+| `nvmlDeviceGetClockOffsets` | 读 | 当前全局偏移和允许范围（按 P-state、按时钟域） | `nvmlClockOffset_v1_t`，见下 |
+| **`nvmlDeviceSetClockOffsets`** | **写** | 设核心 / 显存全局偏移 | “Requires privileged user”，超范围返回 `NVML_ERROR_INVALID_ARGUMENT` |
+| `nvmlDeviceGetMinMaxClockOfPState` | 读 | 锁频下限（取所有 P-state 里最低的图形时钟） | |
+| `nvmlDeviceGetMaxClockInfo(NVML_CLOCK_GRAPHICS)` | 读 | 锁频上限 | 是否等于 mVolt+ 的 3090 MHz 待确认 |
+| **`nvmlDeviceSetGpuLockedClocks`** / **`nvmlDeviceResetGpuLockedClocks`** | **写** | 锁核心频率 / 释放 | Volta 及以后，需要管理员权限。NVML **没有**读锁频的函数，读回改用 NVAPI 锁表（见 3.6） |
+| `nvmlDeviceGetPerformanceState` | 读 | 当前 P-state | |
+| `nvmlDeviceGetClockInfo(GRAPHICS / MEM)` | 读 | 核心 / 显存实时频率 | |
+| `nvmlDeviceGetPowerUsage` | 读 | 实时功耗（mW） | |
+| `nvmlDeviceGetTemperature(NVML_TEMPERATURE_GPU)` | 读 | 核心温度 | 新版 nvml.h 标记为 deprecated(13.0)，但 617.42 仍导出；只读 |
+| `nvmlDeviceGetCurrentClocksEventReasons`（回退到 `...ThrottleReasons`） | 读 | 降频原因位掩码 | 位定义见下 |
+
+### 2.1 结构体与常量
+
+```c
+// nvml.h: nvmlClockOffset_v1_t — 24 字节
+typedef struct {
+    unsigned int version;     // NVML_STRUCT_VERSION(ClockOffset, 1) = sizeof | (1 << 24) = 0x01000018
+    nvmlClockType_t type;     // NVML_CLOCK_GRAPHICS = 0, NVML_CLOCK_MEM = 2
+    nvmlPstates_t pstate;     // NVML_PSTATE_0 = 0 ... 15
+    int clockOffsetMHz;
+    int minClockOffsetMHz;
+    int maxClockOffsetMHz;
+} nvmlClockOffset_v1_t;
+
+// nvml.h: nvmlPciInfo_t — 68 字节
+typedef struct nvmlPciInfo_st {
+    char busIdLegacy[16];     // NVML_DEVICE_PCI_BUS_ID_BUFFER_V2_SIZE
+    unsigned int domain, bus, device;
+    unsigned int pciDeviceId;     // device << 16 | vendor，RTX 5090 = 0x2B8510DE
+    unsigned int pciSubSystemId;  // Zotac Solid = 0x176119DA
+    char busId[32];               // NVML_DEVICE_PCI_BUS_ID_BUFFER_SIZE
+} nvmlPciInfo_t;
+```
+
+降频原因位（nvml.h `nvmlClocksEventReason*` / `nvmlClocksThrottleReason*`），nvtune 把它们解码成名字：`0x1 gpu_idle`、`0x2 applications_clocks_setting`、`0x4 sw_power_cap`、`0x8 hw_slowdown`、`0x10 sync_boost`、`0x20 sw_thermal_slowdown`、`0x40 hw_thermal_slowdown`、`0x80 hw_power_brake_slowdown`、`0x100 display_clock_setting`、`0x200 board_limit`、`0x400 reliability`。其他位输出为 `unknown_bit_N`。
+
+**显存偏移单位**：NVML 读写的显存偏移是“等效频率”，数值是 mVolt+ / Afterburner 显示值的 2 倍（prompt 里的观测：mVolt+ 的 −1000..+3000 对应 NVML 的 −2000..+6000；Green Curve 的 `llm-wiki/gpu-backend.md`“Memory-offset units”一节记录了同样的结论）。nvtune 的 `--mem` 和 apply 文件里的 `mem_mhz` 用 mVolt+ 刻度（内部乘 2）；`--mem-nvml` / `mem_nvml_mhz` 直接用 NVML 刻度。输出里两种刻度都给。
+
+## 3. NVAPI（`nvapi64.dll`）
+
+`nvapi64.dll` 只导出一个函数 `nvapi_QueryInterface(NvU32 id)`，其余函数都要按 32 位 ID 取函数指针。私有函数的签名都是 `NvAPI_Status f(NvPhysicalGpuHandle, T* data)`；`data->version` = `MAKE_NVAPI_VERSION(T, ver)` = `sizeof(T) | (ver << 16)`（`nvapi_lite_common.h` 第 248 行）。
+
+### 3.1 公开函数
+
+出处：`nvapi_interface.h` @ NVIDIA/nvapi `51e5aae`。
+
+| 函数 | ID | 用途 |
+|---|---|---|
+| `NvAPI_Initialize` | `0x0150E828` | 初始化 |
+| `NvAPI_Unload` | `0xD22BDD7E` | 退出时卸载 |
+| `NvAPI_GetErrorMessage` | `0x6C2D048C` | 状态码转文本（`char[NVAPI_SHORT_STRING_MAX=64]`） |
+| `NvAPI_EnumPhysicalGPUs` | `0xE5AC921F` | 枚举物理 GPU（最多 `NVAPI_MAX_PHYSICAL_GPUS` = 64 个） |
+| `NvAPI_GPU_GetBusId` | `0x1BE0B8E5` | 用 PCI 总线号把 NVAPI 句柄和 NVML 设备对上 |
+| `NvAPI_GPU_GetPCIIdentifiers` | `0x2DDFB66E` | 再核对一次 PCI ID（`deviceId` 和 NVML 的 `pciDeviceId` 格式相同） |
+
+用到的状态码（`nvapi_lite_common.h`）：`NVAPI_OK 0`、`NVAPI_INCOMPATIBLE_STRUCT_VERSION -9`、`NVAPI_NOT_SUPPORTED -104`、`NVAPI_INVALID_USER_PRIVILEGE -137`（映射到退出码 3）。
+
+### 3.2 私有函数 ID
+
+| 用途 | ID | LACT 名称（`nvapi.rs` 第 32–38 行） | NvAPIWrapper 名称（`FunctionId.cs`） | Green Curve | nvtune 中 |
+|---|---|---|---|---|---|
+| 曲线点信息（哪些点存在、类型） | `0x507B4B59` | `CLOCK_CLIENT_CLK_VF_POINTS_GET_INFO` | `NvAPI_GPU_GetClockBoostMask` | `getInfoId`（`vf_backends.cpp`） | 只读 |
+| 曲线点状态（电压、生效频率、原厂基准） | `0x21537AD4` | `..._GET_STATUS` | `NvAPI_GPU_GetVFPCurve` | `getStatusId` | 只读 |
+| 曲线点控制（每点偏移）读 | `0x23F1B133` | `..._GET_CONTROL` | `NvAPI_GPU_GetClockBoostTable` | `getControlId` | 只读 |
+| 曲线点控制（每点偏移）写 | `0x0733E009` | `..._SET_CONTROL` | `NvAPI_GPU_SetClockBoostTable` | `setControlId` | **nvtune 唯一的私有写调用** |
+| 电压轨状态（核心电压） | `0x465F9BCF` | `CLIENT_VOLT_RAILS_GET_STATUS` | `NvAPI_GPU_GetCurrentVoltage` | `llm-wiki/gpu-backend.md`（版本 `0x0001004C`） | 只读 |
+| 客户端锁表（谁锁了频率 / 电压） | `0xE440B867` | — | `NvAPI_GPU_GetClockBoostLock` | `source/nvapi_client_lock_table.h` | 只读；对应的 setter（NvAPIWrapper 里的 `0x39442CFB`）**不用** |
+
+文件链接：
+- LACT：[nvapi.rs](https://github.com/ilya-zlobintsev/LACT/blob/0e88b69dad2557f797052f7268ab04265702607e/lact-daemon/src/server/gpu_controller/nvidia/nvapi.rs)、[nvidia.rs](https://github.com/ilya-zlobintsev/LACT/blob/0e88b69dad2557f797052f7268ab04265702607e/lact-daemon/src/server/gpu_controller/nvidia.rs)（`get_vf_curve`、`build_curve_control`、`vf_curve_point_is_editable`）
+- Green Curve：[source/vf_backends.cpp](https://github.com/aufkrawall/green-curve/blob/32271cc556f9346493bfcc5ea687eee951767a82/source/vf_backends.cpp)、[source/nvapi_client_lock_table.h](https://github.com/aufkrawall/green-curve/blob/32271cc556f9346493bfcc5ea687eee951767a82/source/nvapi_client_lock_table.h)、[llm-wiki/gpu-backend.md](https://github.com/aufkrawall/green-curve/blob/32271cc556f9346493bfcc5ea687eee951767a82/llm-wiki/gpu-backend.md)
+- NvAPIWrapper：[FunctionId.cs](https://github.com/falahati/NvAPIWrapper/blob/2a41eb4d6b1bceff5dbb33a3b5ea70bd582214a7/NvAPIWrapper/Native/Helpers/FunctionId.cs)、[Native/GPU/Structures/](https://github.com/falahati/NvAPIWrapper/tree/2a41eb4d6b1bceff5dbb33a3b5ea70bd582214a7/NvAPIWrapper/Native/GPU/Structures)（`PrivateClockBoostMasksV1.cs`、`PrivateVFPCurveV1.cs`、`PrivateClockBoostTableV1.cs`、`PrivateVoltageStatusV1.cs`、`PrivateClockBoostLockV2.cs`）
+
+### 3.3 曲线点信息 `VfPointsInfoV1`：0x182C 字节，版本 1，version 字 `0x0001182C`
+
+```c
+struct VfPointInfoV1 {        // 24 字节（21 字节 + 补齐到 4）
+    uint32_t type;            // 0 = PROG（可编程）
+    uint8_t  voltageBased;    // bVoltageBased
+    uint8_t  rsvd[16];
+};
+struct VfPointsInfoV1 {       // 4 + 32 + 32 + 255*24 = 6188 = 0x182C
+    uint32_t version;
+    uint32_t mask[8];         // 256 位：第 i 位为 1 表示第 i 个点存在（输出）
+    uint8_t  rsvd[32];
+    VfPointInfoV1 points[255];
+};
+```
+印证：LACT `ClockClientClkVfPointsInfoV1`；Green Curve `infoBufferSize 0x182C, infoVersion 1, infoMaskOffset 0x04`；NvAPIWrapper `PrivateClockBoostMasksV1` 总长同为 6188 字节（它把数组解释成 103 个 24 字节条目 + 填充，总长相同）。
+
+可编辑点的判定沿用 LACT 的 `vf_curve_point_is_editable`：`type == 0 && voltageBased == 1`。
+
+### 3.4 曲线点状态：优先 V3，被拒时回退 V1
+
+**`VfPointsStatusV3`**（LACT `ClockClientClkVfPointsStatusV3`），88844 字节，version 字 = `88844 | (3 << 16)` = `0x00035B0C`（尺寸超过 16 位，和 LACT 的 `make_version` 算法一致）：
+
+```c
+struct VfTupleV1 { uint32_t freqKhz; uint32_t voltageUv; uint8_t rsvd[32]; };   // 40 字节
+struct VfPointStatusV3 {      // 348 字节
+    uint32_t type;
+    uint32_t freqKhz;         // 生效频率
+    uint32_t voltageUv;       // 点电压
+    VfTupleV1 base;           // 原厂基准（bVfTupleBaseSupported 时有效）
+    VfTupleV1 offset;         // 偏移元组（含义未确认，原样输出）
+    uint8_t  rsvd[256];
+};
+struct VfPointsStatusV3 {     // 偏移 104 处开始 points
+    uint32_t version;
+    uint32_t mask[8];         // 输入：用 Info 返回的 mask
+    uint8_t  baseSupported;   // bVfTupleBaseSupported
+    uint8_t  rsvd[64];
+    VfPointStatusV3 points[255];
+};
+```
+
+**`VfPointsStatusV1`**，0x1C28 字节，version 字 `0x00011C28`：
+
+```c
+struct VfPointStatusV1 { uint32_t unknown0; uint32_t freqKhz; uint32_t voltageUv; uint8_t rsvd[16]; };  // 0x1C
+struct VfPointsStatusV1 {     // 4 + 32 + 32 + 255*28 = 7208 = 0x1C28
+    uint32_t version; uint32_t mask[8]; uint8_t rsvd[32];
+    VfPointStatusV1 points[255];   // 从 0x44 开始
+};
+```
+印证：Green Curve 在 Blackwell 上用的就是这个（`statusBufferSize 0x1C28, statusVersion 1, statusMaskOffset 0x04, statusEntriesOffset 0x48, statusEntryStride 0x1C`；0x48 是第 0 个条目里频率字段的位置，即条目从 0x44 开始、前面有一个 u32）；NvAPIWrapper `PrivateVFPCurveV1`，7208 字节，条目为 `{u32, 频率 kHz, 电压 µV, 4×u32}`。
+
+调用顺序（与 LACT 相同）：GetInfo → GetStatus(mask) → GetControl(mask)。nvtune 先发 V3，驱动拒绝（通常是 `NVAPI_INCOMPATIBLE_STRUCT_VERSION`；权限错误除外）就改用 V1，并在输出里标 `status_layout` 和 `status_note`。用 V1 时没有原厂基准，“原厂频率”只能按 LACT 对 Turing 的做法推算：`freq − 点偏移`。这个推算值是否包含全局偏移，正是要在目标机上确认的问题。
+
+### 3.5 曲线点控制 `VfPointsControlV1`：0x2420 字节，版本 1，version 字 `0x00012420`（读写同一结构）
+
+```c
+struct VfPointControlV1 {     // 0x24 = 36 字节
+    uint32_t type;
+    uint8_t  rsvd[16];
+    int32_t  freqOffsetKhz;   // 偏移 0x14：data.prog.freqOffsetKhz（16 字节 union 的第一个成员）
+    uint8_t  rsvd2[12];
+};
+struct VfPointsControlV1 {    // 4 + 32 + 32 + 255*36 = 9248 = 0x2420
+    uint32_t version;
+    uint32_t mask[8];         // 输入：用 Info 返回的 mask
+    uint8_t  rsvd[32];
+    VfPointControlV1 points[255];  // 从 0x44 开始
+};
+```
+印证：LACT `ClockClientClkVfPointsControlV1` / `ClockClientClkVfPointControlProgV1 { freq_offset_khz: NvS32 }`；Green Curve `controlBufferSize 0x2420, controlVersion 1, controlMaskOffset 0x04, controlEntryBaseOffset 0x44, controlEntryStride 0x24, controlEntryDeltaOffset 0x14, graphicsFrequencyScale 1`（Blackwell 为 1，只有 Pascal 为 2，即 Pascal 上原始值是 MHz 的 2 倍）；NvAPIWrapper `PrivateClockBoostTableV1`，9248 字节，偏移在 5 个 u32 之后。
+
+写法（读-改-写，与 LACT `apply_vf_curve` 相同）：GetInfo → GetControl(mask) → 只改目标点的 `freqOffsetKhz` → SetControl。其他点原样写回。
+
+### 3.6 只读辅助结构
+
+**电压轨 `VoltRailsStatusV1`**：76 字节，version 字 `0x0001004C`
+
+```c
+struct VoltRailStatusV1  { uint32_t railId; uint32_t currentVoltageUv; uint8_t rsvd[32]; };  // 40
+struct VoltRailsStatusV1 { uint32_t version; uint8_t rsvd[32]; VoltRailStatusV1 rails[1]; }; // 76
+```
+出处：LACT `ClientVoltRailsStatusV1`（取 `rails[0].current_voltage_uv`）；Green Curve 文档“`0x465F9BCFu`, version `0x0001004Cu`”。
+
+**客户端锁表 `ClientLockTableV1`**：0x30C 字节，version 字 `0x0001030C`
+
+```c
+struct ClientLockEntry   { uint32_t index, unknown1, mode, unknown3, value, unknown5; };   // 24
+struct ClientLockTableV1 { uint32_t version, flags, count; ClientLockEntry entries[32]; }; // 0x30C
+// mode: 0 无, 2 频率(kHz), 3 电压(µV)
+// entries[0] = 图形时钟上限, entries[1] = 下限（0 表示无下限）, entries[6] = V/F 电压锁
+```
+出处：Green Curve `source/nvapi_client_lock_table.h`（作者在 RTX 5070、驱动 621.24 上验证：NVML 锁 1500/1500 → 条目 0 和 1 为 mode 2、值 1500000；NVML 锁 0/1500 → 条目 1 值为 0；其他工具的 925 mV 点锁 → 条目 6 为 mode 3、值 925000）。nvtune 的解码规则和它一样保守：版本不符、`count > 32`、`index != i`、出现未见过的 mode/条目、数值不合理，都判为“未知”（`known:false`），不做猜测。读不到锁表时，锁频写入的结果标为 `verified:false` 并给出警告，不算失败。
+
+## 4. 写入路径一览（审计用）
+
+整个程序里能改变显卡状态的调用只有下面这些，都经过 `IGpuBackend` 接口（[src/core/backend.h](../src/core/backend.h)）：
+
+| 接口方法 | 实际调用 |
+|---|---|
+| `setPowerLimit` | `nvmlDeviceSetPowerManagementLimit` |
+| `setClockOffset` | `nvmlDeviceSetClockOffsets`（图形或显存，指定 P-state） |
+| `setLockedClocks` / `resetLockedClocks` | `nvmlDeviceSetGpuLockedClocks` / `nvmlDeviceResetGpuLockedClocks` |
+| `setCurveOffsets` | NVAPI `0x0733E009`（ClkVfPointsSetControl） |
+
+可以用下面的命令自查，结果应当只有上表这几处（NVML 的 3 个 setter、1 个 reset，NVAPI 的 1 个 SetControl）：
+
+```powershell
+Select-String -Path src\win\*.cpp -Pattern '"nvml[A-Za-z]*(Set|Reset)[A-Za-z]*"|ID_[A-Za-z]*Set[A-Za-z]*'
+```
+
+电压边界、OCP、风扇、VBIOS、XBAR/SYS/Video 时钟、显存锁频、电压锁（`0x39442CFB`）、注册表都没有写入路径。上面这些调用都只改驱动的运行时状态，不写固件或注册表（曲线控制是否在重启后保留，见“未确认”第 9 条）。
+
+## 5. 未确认
+
+下面这些没有在目标机（RTX 5090 / 驱动 617.42 / VBIOS 98.02.2e.00.b1）上验证过。代码按“可能不成立”处理，[target_validation.md](target_validation.md) 里有对应的验证步骤。
+
+1. **Status V3 在 Windows 617.42 上是否被接受。** LACT 在 Linux 上用 V3（含 Blackwell）；Green Curve 在 Windows Blackwell 上用 V1。nvtune 先试 V3，被拒（通常是 -9；除权限错误以外的任何拒绝都算）就回退 V1，输出 `status_layout`，回退原因写在 `status_note`。V3 里 `offset` 元组的含义（是点偏移、总偏移还是别的）没有资料，原样输出为 `tuple_offset_*`。
+2. **RTX 5090 的曲线点数和电压步长。** Green Curve 在 RTX 5070 上记录的是 128 点、频率按 15 MHz 一档（`APPLY_CLOCK_BIN_TOLERANCE_MHZ`）。5090 的点数、电压步长（prompt 推断是 5 mV）以及可编辑点覆盖的电压范围（mVolt+ 显示 800–1035 mV）都以 `curve get` 实测为准。代码按 mask 动态处理，不写死点数。
+3. **点偏移本身的允许范围。** 没有任何驱动接口报告逐点范围。Green Curve 的结论（`gpu-backend.md`“Per-point VF negative offset floor decoupling”一节）：NVML 和 Pstates20 都只给全局（标量）范围；在 Blackwell 上，驱动接受过 −2045 MHz 的点偏移，而全局下限是 −1000 MHz。正向上限没有资料。nvtune 默认把全局 P0 核心偏移范围当作点范围（与 LACT 一致，输出 `source: assumed_equal_to_nvml_core_offset_range_p0`），可以用 `--point-range-khz MIN,MAX` 显式放宽，以便在目标机上探测真实范围。
+4. **点偏移和全局偏移是否叠加、总和是否被截在 +1000 MHz。** 没有资料能直接回答。Green Curve 文档只说锁频和 VF 偏移“共存”。`curve get` 在 V3 可用时对每个点输出 `total_offset_khz = freq − base`、`residual_khz = total − 点偏移`，并给出汇总判断（`analysis.stacking`）。V1 下无法判断。
+5. **点偏移的取值粒度。** 驱动是否原样保存任意 kHz 值（还是取整到某个步长）未知。nvtune 读回后严格比对：驱动若改动了数值，就报 `readback_mismatch` 并撤回。这本身也是一种探测手段。
+6. **客户端锁表在 617.42 上的布局。** 只在 621.24（RTX 5070）上被验证过。解码失败时锁频结果标为“未验证”，不会误判。
+7. **电压轨 V1 在 617.42 上可用。** 读不到时 `telemetry.core_voltage_uv` 为 null，并在 `telemetry.errors` 里给出原因。
+8. **私有曲线接口是否需要管理员权限才能读。** Green Curve 的 README 要求在管理员权限下运行只读自检，“so the private VF surface is readable”。非管理员时读取若返回 `NVAPI_INVALID_USER_PRIVILEGE`，nvtune 报退出码 3。
+9. **曲线点偏移是否持久化。** 推测只是运行时状态（Green Curve 在每次登录时重新应用；驱动重启应当清除），未验证。
+10. **锁频范围。** 上限取自 `nvmlDeviceGetMaxClockInfo(GRAPHICS)`，是否等于 mVolt+ 显示的 3090 MHz 待核对；下限取所有 P-state 的最低图形时钟。
+11. **Afterburner 写的偏移在 NVML 里读成 0 的现象。** 一个可能的解释是 Afterburner 走的是 NVAPI Pstates20 路径（`SetPstates20`，ID `0x0F4DAE6B`，见 [Skyworks-Neo/nvoc 的 oc-surface-audit.md](https://github.com/Skyworks-Neo/nvoc/blob/f1fdd6a292a3f97700125bfcb2cb8428dd1eb433/docs/reverse-engineering/nvapi/oc-surface-audit.md)，Apache-2.0），而 NVML 的 `GetClockOffsets` 读不到它。这只是假设。nvtune 不读也不写 Pstates20，所以 `reset-stock` **清不掉** Afterburner 那条路径写入的偏移；判断是否回到原厂仍要看实测频率，必要时重启驱动。
+12. **曲线写入时机。** Green Curve 记录过 Blackwell 上一次驱动崩溃（`gpu-backend.md`，2026-09-13 条目），当时在 3D 负载下写曲线，曲线读数是 3637 MHz，而 GPU 实际跑在 2925 MHz。之后他们改成先锁上限、再写曲线。nvtune 的执行顺序也是“先设新的锁频上限 → 写曲线 → 写全局偏移 → 最后释放锁”，但仍建议**只在空载时写曲线**。
+13. **原厂基准会漂移。** LACT 的注释说 base 曲线随负载、温度变化，只适合展示和校验。所以单调性检查用的是写入当时的快照。
+14. **显存偏移的 2 倍关系。** 来自 prompt 的观测和 Green Curve 的结论，目标机上要用 mVolt+ 对照确认。

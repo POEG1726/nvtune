@@ -1,0 +1,15 @@
+{
+  "nvtune_apply": 1,
+  "comment": "Example only. Values are placeholders: validate on the target with --dry-run first.",
+  "power": { "percent": 95 },
+  "offsets": { "core_mhz": 0, "mem_mhz": 500, "pstate": 0 },
+  "lock": "release",
+  "curve": {
+    "reset_others": false,
+    "allow_nonmonotonic": false,
+    "points": [
+      { "voltage_uv": 850000, "offset_khz": 15000 },
+      { "voltage_uv": 855000, "offset_khz": 15000 }
+    ]
+  }
+}

@@ -1,0 +1,1102 @@
+#include "core.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <functional>
+#include <limits>
+#include <map>
+#include <set>
+
+namespace nvtune {
+
+// ---- small helpers -------------------------------------------------------
+
+const char* domainName(ClockDomain d) { return d == ClockDomain::Core ? "core" : "mem"; }
+
+static Json optJson(const std::optional<uint32_t>& v) { return v ? Json(*v) : Json(); }
+static Json optJson(const std::optional<int>& v) { return v ? Json(*v) : Json(); }
+
+// Formats a number for human-readable messages: at most 2 decimals, no trailing zeros.
+static std::string num(double v) {
+    char buf[64];
+    std::snprintf(buf, sizeof buf, "%.2f", v);
+    std::string s = buf;
+    while (!s.empty() && s.back() == '0') s.pop_back();
+    if (!s.empty() && s.back() == '.') s.pop_back();
+    return s;
+}
+
+static double round2(double v) { return std::round(v * 100.0) / 100.0; }
+
+static double percentOf(uint32_t mw, uint32_t defaultMw) {
+    return defaultMw ? round2(mw * 100.0 / defaultMw) : 0.0;
+}
+
+Json deviceJson(const DeviceInfo& d) {
+    Json j = Json::object();
+    j.set("index", d.index);
+    j.set("name", d.name);
+    j.set("pci_device_id", hex32(d.pciDeviceId));
+    j.set("pci_subsystem_id", hex32(d.pciSubsystemId));
+    j.set("bus_id", d.busId);
+    j.set("vbios", d.vbios);
+    j.set("driver_version", d.driverVersion);
+    j.set("is_target_device", d.pciDeviceId == kTargetPciDeviceId);
+    return j;
+}
+
+Json lockStateJson(const LockState& s) {
+    Json j = Json::object();
+    j.set("known", s.known);
+    j.set("max_mhz", optJson(s.maxMhz));
+    j.set("min_mhz", optJson(s.minMhz));
+    j.set("voltage_lock_uv", optJson(s.voltageUv));
+    if (!s.detail.empty()) j.set("detail", s.detail);
+    return j;
+}
+
+std::vector<std::string> decodeClocksEventReasons(uint64_t mask) {
+    // Bit values from nvml.h (nvmlClocksEventReason* / nvmlClocksThrottleReason*).
+    static const std::pair<uint64_t, const char*> kBits[] = {
+        {0x1, "gpu_idle"},
+        {0x2, "applications_clocks_setting"},
+        {0x4, "sw_power_cap"},
+        {0x8, "hw_slowdown"},
+        {0x10, "sync_boost"},
+        {0x20, "sw_thermal_slowdown"},
+        {0x40, "hw_thermal_slowdown"},
+        {0x80, "hw_power_brake_slowdown"},
+        {0x100, "display_clock_setting"},
+        {0x200, "board_limit"},
+        {0x400, "reliability"},
+    };
+    std::vector<std::string> out;
+    uint64_t known = 0;
+    for (const auto& b : kBits) {
+        known |= b.first;
+        if (mask & b.first) out.emplace_back(b.second);
+    }
+    for (int bit = 0; bit < 64; ++bit) {
+        uint64_t m = 1ull << bit;
+        if ((mask & m) && !(known & m)) out.push_back("unknown_bit_" + std::to_string(bit));
+    }
+    return out;
+}
+
+static std::string lower(std::string s) {
+    for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+static bool allDigits(const std::string& s) {
+    return !s.empty() && std::all_of(s.begin(), s.end(), [](char c) { return c >= '0' && c <= '9'; });
+}
+
+// ---- device selection -----------------------------------------------------
+
+DeviceInfo selectGpu(IGpuBackend& backend, const Options& opt) {
+    std::vector<DeviceInfo> devs = backend.listDevices();
+    Json list = Json::array();
+    for (const auto& d : devs) list.push(deviceJson(d));
+    Json detail = Json::object();
+    detail.set("devices", list);
+
+    if (devs.empty()) throw deviceError("no NVIDIA GPU found", detail);
+
+    const DeviceInfo* chosen = nullptr;
+    if (opt.gpuSelector) {
+        const std::string sel = lower(*opt.gpuSelector);
+        for (const auto& d : devs) {
+            if (allDigits(sel)) {
+                if (std::to_string(d.index) == sel) chosen = &d;
+            } else {
+                std::string bus = lower(d.busId);
+                if (bus == sel || (bus.size() >= sel.size() && bus.compare(bus.size() - sel.size(), sel.size(), sel) == 0))
+                    chosen = &d;
+            }
+            if (chosen) break;
+        }
+        if (!chosen) throw deviceError("no GPU matches --gpu " + *opt.gpuSelector, detail);
+    } else {
+        if (devs.size() > 1)
+            throw deviceError("more than one NVIDIA GPU present; select one with --gpu INDEX|BUS_ID", detail);
+        chosen = &devs[0];
+    }
+
+    if (chosen->pciDeviceId != kTargetPciDeviceId && !opt.allowUnsupportedDevice) {
+        throw deviceError("selected GPU " + hex32(chosen->pciDeviceId) +
+                              " is not 10DE:2B85 (RTX 5090); refusing to operate on it "
+                              "(override with --allow-unsupported-device)",
+                          detail);
+    }
+    backend.selectDevice(chosen->index);
+    return *chosen;
+}
+
+// ---- curve helpers -------------------------------------------------------
+
+PointRange pointOffsetRange(IGpuBackend& backend, const Options& opt) {
+    if (opt.pointRangeKhz) return {opt.pointRangeKhz->first, opt.pointRangeKhz->second, "cli_override"};
+    OffsetInfo o = backend.getClockOffset(ClockDomain::Core, 0);
+    // No driver interface reports a per-point range. Default to the NVML P0
+    // graphics offset range (same choice as LACT); the target-machine
+    // validation is expected to measure the real per-point limits.
+    return {o.minMhz * 1000, o.maxMhz * 1000, "assumed_equal_to_nvml_core_offset_range_p0"};
+}
+
+int64_t pointBaseKhz(const VfPoint& p) {
+    if (p.baseFreqKhz) return static_cast<int64_t>(*p.baseFreqKhz);
+    return static_cast<int64_t>(p.freqKhz) - p.offsetKhz;
+}
+
+std::vector<MonotonicViolation> checkMonotonic(const VfCurve& curve, const std::map<int, int32_t>& predicted) {
+    std::vector<const VfPoint*> pts;
+    for (const auto& p : curve.points)
+        if (p.editable) pts.push_back(&p);
+    std::stable_sort(pts.begin(), pts.end(), [](const VfPoint* a, const VfPoint* b) {
+        if (a->voltageUv != b->voltageUv) return a->voltageUv < b->voltageUv;
+        return a->index < b->index;
+    });
+    auto offsetOf = [&](const VfPoint* p) {
+        auto it = predicted.find(p->index);
+        return it != predicted.end() ? it->second : p->offsetKhz;
+    };
+    std::vector<MonotonicViolation> out;
+    for (size_t k = 1; k < pts.size(); ++k) {
+        const VfPoint* lo = pts[k - 1];
+        const VfPoint* hi = pts[k];
+        int64_t fLo = pointBaseKhz(*lo) + offsetOf(lo);
+        int64_t fHi = pointBaseKhz(*hi) + offsetOf(hi);
+        if (fHi < fLo) {
+            bool changed = offsetOf(lo) != lo->offsetKhz || offsetOf(hi) != hi->offsetKhz;
+            out.push_back({lo->index, hi->index, lo->voltageUv, hi->voltageUv, fLo, fHi, changed});
+        }
+    }
+    return out;
+}
+
+static Json violationJson(const MonotonicViolation& v) {
+    Json j = Json::object();
+    j.set("lower_index", v.lowerIndex);
+    j.set("lower_voltage_uv", v.lowerVoltageUv);
+    j.set("lower_freq_khz", v.lowerFreqKhz);
+    j.set("upper_index", v.upperIndex);
+    j.set("upper_voltage_uv", v.upperVoltageUv);
+    j.set("upper_freq_khz", v.upperFreqKhz);
+    return j;
+}
+
+// ---- read-only reports -----------------------------------------------------
+
+static Json errorJson(const std::exception& e) {
+    Json j = Json::object();
+    j.set("error", e.what());
+    return j;
+}
+
+Json buildCurveReport(IGpuBackend& backend, const Options& opt) {
+    VfCurve c = backend.getCurve();
+    Json out = Json::object();
+    out.set("status_layout", c.statusLayout);
+    out.set("base_tuple_supported", c.baseSupported);
+    if (!c.statusNote.empty()) out.set("status_note", c.statusNote);
+
+    std::optional<int> globalMhz;
+    try {
+        OffsetInfo g = backend.getClockOffset(ClockDomain::Core, 0);
+        globalMhz = g.currentMhz;
+        Json gj = Json::object();
+        gj.set("pstate", 0);
+        gj.set("mhz", g.currentMhz);
+        gj.set("min_mhz", g.minMhz);
+        gj.set("max_mhz", g.maxMhz);
+        out.set("global_core_offset", gj);
+    } catch (const std::exception& e) {
+        out.set("global_core_offset", errorJson(e));
+    }
+    try {
+        PointRange r = pointOffsetRange(backend, opt);
+        Json rj = Json::object();
+        rj.set("min_khz", r.minKhz);
+        rj.set("max_khz", r.maxKhz);
+        rj.set("source", r.source);
+        out.set("point_offset_range", rj);
+    } catch (const std::exception& e) {
+        out.set("point_offset_range", errorJson(e));
+    }
+
+    const int64_t globalKhz = globalMhz ? static_cast<int64_t>(*globalMhz) * 1000 : 0;
+    int editable = 0;
+    int compared = 0, equalGlobal = 0, equalZero = 0;
+    int64_t residMin = std::numeric_limits<int64_t>::max(), residMax = std::numeric_limits<int64_t>::min();
+    int64_t maxTotal = std::numeric_limits<int64_t>::min();
+    Json points = Json::array();
+    for (const auto& p : c.points) {
+        Json pj = Json::object();
+        pj.set("index", p.index);
+        pj.set("voltage_uv", p.voltageUv);
+        pj.set("base_freq_khz", optJson(p.baseFreqKhz));
+        pj.set("offset_khz", p.offsetKhz);
+        pj.set("freq_khz", p.freqKhz);
+        pj.set("editable", p.editable);
+        pj.set("type", p.type);
+        pj.set("voltage_based", p.voltageBased);
+        pj.set("base_voltage_uv", optJson(p.baseVoltageUv));
+        pj.set("tuple_offset_freq_khz", optJson(p.tupleOffsetFreqKhz));
+        pj.set("tuple_offset_voltage_uv", optJson(p.tupleOffsetVoltageUv));
+        if (p.editable) ++editable;
+        if (p.baseFreqKhz) {
+            // residual = what remains of the effective frequency after base and
+            // the point's own offset are removed. If offsets stack, it equals
+            // the global offset on every unclamped point.
+            int64_t total = static_cast<int64_t>(p.freqKhz) - *p.baseFreqKhz;
+            int64_t resid = total - p.offsetKhz;
+            pj.set("total_offset_khz", total);
+            pj.set("residual_khz", resid);
+            if (p.editable) {
+                ++compared;
+                residMin = std::min(residMin, resid);
+                residMax = std::max(residMax, resid);
+                maxTotal = std::max(maxTotal, total);
+                if (globalMhz && resid == globalKhz) ++equalGlobal;
+                if (resid == 0) ++equalZero;
+            }
+        }
+        points.push(pj);
+    }
+    out.set("point_count", static_cast<int>(c.points.size()));
+    out.set("editable_count", editable);
+    out.set("points", points);
+
+    Json analysis = Json::object();
+    std::map<int, int32_t> current;
+    for (const auto& p : c.points) current[p.index] = p.offsetKhz;
+    auto viol = checkMonotonic(c, current);
+    analysis.set("monotonic", viol.empty());
+    Json vj = Json::array();
+    for (const auto& v : viol) vj.push(violationJson(v));
+    analysis.set("monotonic_violations", vj);
+
+    Json st = Json::object();
+    if (compared == 0) {
+        st.set("available", false);
+        st.set("reason", "driver did not return the V3 base tuple; stock frequency per point is unknown");
+    } else {
+        st.set("available", true);
+        st.set("points_compared", compared);
+        st.set("global_core_offset_khz", globalMhz ? Json(globalKhz) : Json());
+        st.set("residual_khz_min", residMin);
+        st.set("residual_khz_max", residMax);
+        st.set("points_residual_equals_global", equalGlobal);
+        st.set("points_residual_zero", equalZero);
+        st.set("max_total_offset_khz", maxTotal);
+        std::string interp;
+        if (globalMhz && equalGlobal == compared && globalKhz != 0)
+            interp = "additive: freq = base + point_offset + global_offset on every compared point";
+        else if (equalZero == compared && globalKhz != 0)
+            interp = "global offset not visible in curve status: freq = base + point_offset";
+        else if (globalKhz == 0)
+            interp = "global offset is 0; set a non-zero global offset to test stacking";
+        else
+            interp = "mixed: inspect per-point residual_khz (possible clamping at the top of the curve or base drift)";
+        st.set("interpretation", interp);
+    }
+    analysis.set("stacking", st);
+    out.set("analysis", analysis);
+    return out;
+}
+
+Json buildStatus(IGpuBackend& backend, const DeviceInfo& dev, const Options& opt) {
+    Json out = Json::object();
+    out.set("device", deviceJson(dev));
+
+    Json priv = Json::object();
+    priv.set("elevated", backend.isElevated());
+    out.set("privileges", priv);
+
+    try {
+        PowerInfo p = backend.getPower();
+        Json pj = Json::object();
+        pj.set("current_mw", p.currentMw);
+        pj.set("default_mw", p.defaultMw);
+        pj.set("min_mw", p.minMw);
+        pj.set("max_mw", p.maxMw);
+        pj.set("enforced_mw", optJson(p.enforcedMw));
+        pj.set("current_percent", percentOf(p.currentMw, p.defaultMw));
+        pj.set("min_percent", percentOf(p.minMw, p.defaultMw));
+        pj.set("max_percent", percentOf(p.maxMw, p.defaultMw));
+        out.set("power", pj);
+    } catch (const std::exception& e) {
+        out.set("power", errorJson(e));
+    }
+
+    try {
+        Json offs = Json::array();
+        for (int ps : backend.supportedPstates()) {
+            Json pj = Json::object();
+            pj.set("pstate", ps);
+            try {
+                OffsetInfo o = backend.getClockOffset(ClockDomain::Core, ps);
+                Json cj = Json::object();
+                cj.set("mhz", o.currentMhz);
+                cj.set("min_mhz", o.minMhz);
+                cj.set("max_mhz", o.maxMhz);
+                pj.set("core", cj);
+            } catch (const std::exception& e) {
+                pj.set("core", errorJson(e));
+            }
+            try {
+                OffsetInfo o = backend.getClockOffset(ClockDomain::Mem, ps);
+                Json mj = Json::object();
+                mj.set("nvml_mhz", o.currentMhz);
+                mj.set("nvml_min_mhz", o.minMhz);
+                mj.set("nvml_max_mhz", o.maxMhz);
+                mj.set("mhz", memDisplayFromNvml(o.currentMhz));
+                mj.set("min_mhz", memDisplayFromNvml(o.minMhz));
+                mj.set("max_mhz", memDisplayFromNvml(o.maxMhz));
+                pj.set("mem", mj);
+            } catch (const std::exception& e) {
+                pj.set("mem", errorJson(e));
+            }
+            offs.push(pj);
+        }
+        Json oj = Json::object();
+        oj.set("mem_unit_note", "mem.mhz = nvml_mhz / 2 (mVolt+/Afterburner scale)");
+        oj.set("pstates", offs);
+        out.set("offsets", oj);
+    } catch (const std::exception& e) {
+        out.set("offsets", errorJson(e));
+    }
+
+    Json lock = Json::object();
+    try {
+        LockRange r = backend.getLockRange();
+        Json rj = Json::object();
+        rj.set("min_mhz", r.minMhz);
+        rj.set("max_mhz", r.maxMhz);
+        lock.set("range", rj);
+    } catch (const std::exception& e) {
+        lock.set("range", errorJson(e));
+    }
+    try {
+        lock.set("state", lockStateJson(backend.getLockState()));
+    } catch (const std::exception& e) {
+        lock.set("state", errorJson(e));
+    }
+    out.set("lock", lock);
+
+    try {
+        VfCurve c = backend.getCurve();
+        Json cj = Json::object();
+        int editable = 0, nonzero = 0;
+        uint32_t vmin = 0, vmax = 0;
+        for (const auto& p : c.points) {
+            if (!p.editable) continue;
+            if (editable == 0 || p.voltageUv < vmin) vmin = p.voltageUv;
+            if (editable == 0 || p.voltageUv > vmax) vmax = p.voltageUv;
+            ++editable;
+            if (p.offsetKhz != 0) ++nonzero;
+        }
+        cj.set("status_layout", c.statusLayout);
+        cj.set("point_count", static_cast<int>(c.points.size()));
+        cj.set("editable_count", editable);
+        cj.set("editable_voltage_min_uv", vmin);
+        cj.set("editable_voltage_max_uv", vmax);
+        cj.set("nonzero_offset_points", nonzero);
+        try {
+            PointRange r = pointOffsetRange(backend, opt);
+            Json rj = Json::object();
+            rj.set("min_khz", r.minKhz);
+            rj.set("max_khz", r.maxKhz);
+            rj.set("source", r.source);
+            cj.set("point_offset_range", rj);
+        } catch (const std::exception& e) {
+            cj.set("point_offset_range", errorJson(e));
+        }
+        out.set("curve", cj);
+    } catch (const std::exception& e) {
+        out.set("curve", errorJson(e));
+    }
+
+    Telemetry t = backend.getTelemetry();
+    Json tj = Json::object();
+    tj.set("pstate", optJson(t.pstate));
+    tj.set("core_mhz", optJson(t.coreMhz));
+    tj.set("mem_mhz", optJson(t.memMhz));
+    tj.set("core_voltage_uv", optJson(t.coreVoltageUv));
+    tj.set("power_mw", optJson(t.powerMw));
+    tj.set("temperature_c", optJson(t.temperatureC));
+    if (t.clocksEventReasons) {
+        Json r = Json::object();
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "0x%llx", static_cast<unsigned long long>(*t.clocksEventReasons));
+        r.set("raw", buf);
+        Json a = Json::array();
+        for (auto& s : decodeClocksEventReasons(*t.clocksEventReasons)) a.push(s);
+        r.set("active", a);
+        tj.set("clocks_event_reasons", r);
+    } else {
+        tj.set("clocks_event_reasons", Json());
+    }
+    if (!t.errors.empty()) {
+        Json ej = Json::object();
+        for (const auto& kv : t.errors) ej.set(kv.first, kv.second);
+        tj.set("errors", ej);
+    }
+    out.set("telemetry", tj);
+    return out;
+}
+
+// ---- transactional executor ----------------------------------------------
+
+namespace {
+
+struct Verification {
+    bool ok = true;         // read-back matches (or could not be checked, see verified)
+    bool verified = true;   // false: no read-back path, result is unverified
+    std::string message;
+    Json readback;
+};
+
+struct Step {
+    std::string name;
+    Json before;
+    Json target;
+    std::function<void()> write;
+    std::function<Verification()> verify;
+    std::function<void()> undo;
+    std::function<Verification()> verifyUndo;
+};
+
+Json powerJson(uint32_t mw, uint32_t defaultMw) {
+    Json j = Json::object();
+    j.set("mw", mw);
+    j.set("percent", percentOf(mw, defaultMw));
+    return j;
+}
+
+Json offsetJson(ClockDomain d, int nvmlMhz) {
+    Json j = Json::object();
+    if (d == ClockDomain::Mem) {
+        j.set("nvml_mhz", nvmlMhz);
+        j.set("mhz", memDisplayFromNvml(nvmlMhz));
+    } else {
+        j.set("mhz", nvmlMhz);
+    }
+    return j;
+}
+
+Json lockTargetJson(LockAction a, uint32_t mn, uint32_t mx) {
+    Json j = Json::object();
+    if (a == LockAction::Release) {
+        j.set("released", true);
+    } else {
+        j.set("min_mhz", mn);
+        j.set("max_mhz", mx);
+    }
+    return j;
+}
+
+bool lockMatches(const LockState& s, std::optional<uint32_t> mn, std::optional<uint32_t> mx) {
+    auto norm = [](std::optional<uint32_t> v) { return (v && *v != 0) ? v : std::optional<uint32_t>(); };
+    return norm(s.minMhz) == norm(mn) && norm(s.maxMhz) == norm(mx);
+}
+
+Json curveOffsetsJson(const VfCurve& c, const std::map<int, int32_t>& offs) {
+    Json a = Json::array();
+    for (const auto& kv : offs) {
+        Json j = Json::object();
+        j.set("index", kv.first);
+        for (const auto& p : c.points)
+            if (p.index == kv.first) j.set("voltage_uv", p.voltageUv);
+        j.set("offset_khz", kv.second);
+        a.push(j);
+    }
+    return a;
+}
+
+Verification verifyCurve(IGpuBackend& b, const std::map<int, int32_t>& expected) {
+    Verification v;
+    VfCurve now = b.getCurve();
+    Json mism = Json::array();
+    for (const auto& kv : expected) {
+        const VfPoint* p = nullptr;
+        for (const auto& q : now.points)
+            if (q.index == kv.first) p = &q;
+        if (!p || p->offsetKhz != kv.second) {
+            Json m = Json::object();
+            m.set("index", kv.first);
+            m.set("expected_offset_khz", kv.second);
+            m.set("readback_offset_khz", p ? Json(p->offsetKhz) : Json());
+            mism.push(m);
+        }
+    }
+    if (mism.size()) {
+        v.ok = false;
+        v.message = std::to_string(mism.size()) + " curve point(s) read back different from the requested offset";
+        v.readback = mism;
+    } else {
+        v.readback = Json("all " + std::to_string(expected.size()) + " editable points match");
+    }
+    return v;
+}
+
+}  // namespace
+
+Json executePlan(IGpuBackend& backend, const Plan& plan, const Options& opt) {
+    if (plan.empty()) throw usageError("nothing to do");
+
+    // Refuse early (before any driver write) when not elevated.
+    if (!opt.dryRun && !backend.isElevated()) {
+        throw NvtuneError(ExitCode::Permission, "permission",
+                          "this command writes GPU settings and needs an elevated (administrator) process; "
+                          "nvtune never elevates itself. Re-run from an elevated shell, or use --dry-run");
+    }
+
+    std::vector<std::string> problems;
+    std::vector<std::string> warnings;
+    std::vector<Step> powerSteps, lockSetSteps, curveSteps, offsetSteps, lockReleaseSteps;
+
+    // -- power ------------------------------------------------------------
+    int powerSources = (plan.powerPercent ? 1 : 0) + (plan.powerMw ? 1 : 0) + (plan.powerDefault ? 1 : 0);
+    if (powerSources > 1) throw usageError("give only one of power percent / mW / default");
+    if (powerSources == 1) {
+        PowerInfo p = backend.getPower();
+        uint32_t target = 0;
+        bool ok = true;
+        if (plan.powerPercent) {
+            double pct = *plan.powerPercent;
+            if (!(pct > 0.0) || !std::isfinite(pct)) {
+                problems.push_back("power percent must be a positive number");
+                ok = false;
+            } else {
+                target = static_cast<uint32_t>(std::llround(p.defaultMw * pct / 100.0));
+            }
+        } else if (plan.powerMw) {
+            target = *plan.powerMw;
+        } else {
+            target = p.defaultMw;
+        }
+        if (ok && (target < p.minMw || target > p.maxMw)) {
+            problems.push_back("power limit " + std::to_string(target) + " mW (" +
+                               num(percentOf(target, p.defaultMw)) + " %) is outside the allowed range " +
+                               std::to_string(p.minMw) + ".." + std::to_string(p.maxMw) + " mW (" +
+                               num(percentOf(p.minMw, p.defaultMw)) + ".." +
+                               num(percentOf(p.maxMw, p.defaultMw)) + " %)");
+            ok = false;
+        }
+        if (ok) {
+            const uint32_t before = p.currentMw, def = p.defaultMw;
+            Step s;
+            s.name = "power";
+            s.before = powerJson(before, def);
+            s.target = powerJson(target, def);
+            s.write = [&backend, target] { backend.setPowerLimit(target); };
+            auto check = [&backend, def](uint32_t want) {
+                Verification v;
+                uint32_t got = backend.getPower().currentMw;
+                v.readback = powerJson(got, def);
+                if (got != want) {
+                    v.ok = false;
+                    v.message = "power limit reads back " + std::to_string(got) + " mW, expected " + std::to_string(want);
+                }
+                return v;
+            };
+            s.verify = [check, target] { return check(target); };
+            s.undo = [&backend, before] { backend.setPowerLimit(before); };
+            s.verifyUndo = [check, before] { return check(before); };
+            powerSteps.push_back(std::move(s));
+        }
+    }
+
+    // -- lock -------------------------------------------------------------
+    if (plan.lock != LockAction::None) {
+        LockState before = backend.getLockState();
+        bool ok = true;
+        std::optional<LockRange> range;
+        if (plan.lock == LockAction::Set) {
+            range = backend.getLockRange();
+            if (plan.lockMinMhz > plan.lockMaxMhz) {
+                problems.push_back("lock min " + std::to_string(plan.lockMinMhz) + " MHz is above max " +
+                                   std::to_string(plan.lockMaxMhz) + " MHz");
+                ok = false;
+            }
+            if (plan.lockMinMhz < range->minMhz || plan.lockMaxMhz > range->maxMhz) {
+                problems.push_back("lock " + std::to_string(plan.lockMinMhz) + ".." + std::to_string(plan.lockMaxMhz) +
+                                   " MHz is outside the allowed range " + std::to_string(range->minMhz) + ".." +
+                                   std::to_string(range->maxMhz) + " MHz");
+                ok = false;
+            }
+        }
+        if (!before.known)
+            warnings.push_back("current lock state is unreadable (" + before.detail +
+                               "); rollback of the lock step would release all locks");
+        if (ok) {
+            const LockAction action = plan.lock;
+            const uint32_t mn = plan.lockMinMhz, mx = plan.lockMaxMhz;
+            Step s;
+            s.name = action == LockAction::Set ? "lock" : "lock_release";
+            s.before = lockStateJson(before);
+            s.target = lockTargetJson(action, mn, mx);
+            if (action == LockAction::Set)
+                s.write = [&backend, mn, mx] { backend.setLockedClocks(mn, mx); };
+            else
+                s.write = [&backend] { backend.resetLockedClocks(); };
+            auto check = [&backend](std::optional<uint32_t> wantMin, std::optional<uint32_t> wantMax) {
+                Verification v;
+                LockState now = backend.getLockState();
+                v.readback = lockStateJson(now);
+                if (!now.known) {
+                    v.verified = false;
+                    v.message = "lock state cannot be read back (" + now.detail + "); result is unverified";
+                } else if (!lockMatches(now, wantMin, wantMax)) {
+                    v.ok = false;
+                    v.message = "locked clocks read back different from the request";
+                }
+                return v;
+            };
+            if (action == LockAction::Set)
+                s.verify = [check, mn, mx] { return check(mn, mx); };
+            else
+                s.verify = [check] { return check(std::nullopt, std::nullopt); };
+            const uint32_t rangeMax = range ? range->maxMhz : 0;
+            s.undo = [&backend, before, rangeMax] {
+                if (before.known && before.maxMhz && *before.maxMhz != 0)
+                    backend.setLockedClocks(before.minMhz.value_or(0), *before.maxMhz);
+                else if (before.known && before.minMhz && *before.minMhz != 0)
+                    backend.setLockedClocks(*before.minMhz, rangeMax ? rangeMax : backend.getLockRange().maxMhz);
+                else
+                    backend.resetLockedClocks();
+            };
+            s.verifyUndo = [check, before] {
+                if (!before.known) {
+                    Verification v = check(std::nullopt, std::nullopt);
+                    v.verified = false;
+                    v.message = "lock state before the write was unknown; locks were released";
+                    return v;
+                }
+                return check(before.minMhz, before.maxMhz);
+            };
+            (action == LockAction::Set ? lockSetSteps : lockReleaseSteps).push_back(std::move(s));
+        }
+    }
+
+    // -- curve ------------------------------------------------------------
+    if (!plan.curveEdits.empty() || plan.curveResetOthers) {
+        VfCurve curve = backend.getCurve();
+        std::optional<PointRange> range;
+        try {
+            range = pointOffsetRange(backend, opt);
+        } catch (const std::exception& e) {
+            problems.push_back(std::string("cannot determine the point offset range (") + e.what() +
+                               "); pass --point-range-khz MIN,MAX explicitly");
+        }
+        std::map<int, int32_t> before;  // every editable point
+        for (const auto& p : curve.points)
+            if (p.editable) before[p.index] = p.offsetKhz;
+        if (before.empty()) problems.push_back("the driver reports no editable curve points");
+
+        std::map<int, int32_t> target;
+        for (const auto& e : plan.curveEdits) {
+            const VfPoint* pt = nullptr;
+            std::string label;
+            if (e.index) {
+                label = "index " + std::to_string(*e.index);
+                for (const auto& p : curve.points)
+                    if (p.index == *e.index) pt = &p;
+                if (!pt) {
+                    problems.push_back("curve point " + label + " does not exist");
+                    continue;
+                }
+            } else if (e.voltageUv) {
+                label = std::to_string(*e.voltageUv) + " uV";
+                std::vector<const VfPoint*> hits;
+                for (const auto& p : curve.points)
+                    if (p.editable && p.voltageUv == *e.voltageUv) hits.push_back(&p);
+                if (hits.empty()) {
+                    // Help the caller by naming the closest editable voltages.
+                    const VfPoint* nearest = nullptr;
+                    for (const auto& p : curve.points) {
+                        if (!p.editable) continue;
+                        auto dist = [&](const VfPoint* q) {
+                            return q->voltageUv > *e.voltageUv ? q->voltageUv - *e.voltageUv : *e.voltageUv - q->voltageUv;
+                        };
+                        if (!nearest || dist(&p) < dist(nearest)) nearest = &p;
+                    }
+                    problems.push_back("no editable curve point at exactly " + label +
+                                       (nearest ? " (nearest: index " + std::to_string(nearest->index) + " at " +
+                                                      std::to_string(nearest->voltageUv) + " uV)"
+                                                : std::string()));
+                    continue;
+                }
+                if (hits.size() > 1) {
+                    problems.push_back("voltage " + label + " matches " + std::to_string(hits.size()) +
+                                       " points; select by index instead");
+                    continue;
+                }
+                pt = hits[0];
+            } else {
+                problems.push_back("curve edit without index or voltage");
+                continue;
+            }
+            if (!pt->editable) {
+                problems.push_back("curve point " + label + " is not editable (type " + std::to_string(pt->type) + ")");
+                continue;
+            }
+            if (target.count(pt->index)) {
+                problems.push_back("curve point index " + std::to_string(pt->index) + " is given more than once");
+                continue;
+            }
+            if (range && (e.offsetKhz < range->minKhz || e.offsetKhz > range->maxKhz)) {
+                problems.push_back("offset " + std::to_string(e.offsetKhz) + " kHz for point index " +
+                                   std::to_string(pt->index) + " is outside the allowed range " +
+                                   std::to_string(range->minKhz) + ".." + std::to_string(range->maxKhz) + " kHz (" +
+                                   range->source + ")");
+                continue;
+            }
+            target[pt->index] = e.offsetKhz;
+        }
+        if (plan.curveResetOthers)
+            for (const auto& kv : before)
+                if (!target.count(kv.first)) target[kv.first] = 0;
+
+        std::map<int, int32_t> predicted = before;
+        for (const auto& kv : target) predicted[kv.first] = kv.second;
+        auto viol = checkMonotonic(curve, predicted);
+        Json newViol = Json::array();
+        int preexisting = 0;
+        for (const auto& v : viol) {
+            if (v.involvesChange) newViol.push(violationJson(v));
+            else ++preexisting;
+        }
+        if (preexisting)
+            warnings.push_back(std::to_string(preexisting) +
+                               " monotonicity violation(s) already exist in the current curve and are not touched by this request");
+        if (newViol.size()) {
+            if (plan.allowNonMonotonic) {
+                warnings.push_back("curve will be non-monotonic at " + std::to_string(newViol.size()) +
+                                   " place(s); allowed by --allow-nonmonotonic");
+            } else {
+                problems.push_back("curve would become non-monotonic (frequency drops as voltage rises) at " +
+                                   std::to_string(newViol.size()) + " place(s): " + newViol.dump() +
+                                   "; pass --allow-nonmonotonic to override");
+            }
+        }
+
+        if (!target.empty() && problems.empty()) {
+            std::map<int, int32_t> changedBefore;
+            for (const auto& kv : target) changedBefore[kv.first] = before[kv.first];
+            std::map<int, int32_t> expectedAfter = before;
+            for (const auto& kv : target) expectedAfter[kv.first] = kv.second;
+
+            Step s;
+            s.name = "curve";
+            s.before = curveOffsetsJson(curve, changedBefore);
+            s.target = curveOffsetsJson(curve, target);
+            s.write = [&backend, target] { backend.setCurveOffsets(target); };
+            s.verify = [&backend, expectedAfter] { return verifyCurve(backend, expectedAfter); };
+            s.undo = [&backend, before] { backend.setCurveOffsets(before); };
+            s.verifyUndo = [&backend, before] { return verifyCurve(backend, before); };
+            curveSteps.push_back(std::move(s));
+        }
+    }
+
+    // -- global offsets ---------------------------------------------------------
+    std::set<std::pair<int, int>> seen;
+    for (const auto& r : plan.offsets) {
+        if (!seen.insert({static_cast<int>(r.domain), r.pstate}).second)
+            throw usageError(std::string(domainName(r.domain)) + " offset for P" + std::to_string(r.pstate) +
+                             " given twice");
+        OffsetInfo o = backend.getClockOffset(r.domain, r.pstate);
+        if (r.nvmlMhz < o.minMhz || r.nvmlMhz > o.maxMhz) {
+            if (r.domain == ClockDomain::Mem)
+                problems.push_back("memory offset " + num(memDisplayFromNvml(r.nvmlMhz)) + " MHz (NVML " +
+                                   std::to_string(r.nvmlMhz) + ") is outside the allowed range " +
+                                   num(memDisplayFromNvml(o.minMhz)) + ".." +
+                                   num(memDisplayFromNvml(o.maxMhz)) + " MHz (NVML " +
+                                   std::to_string(o.minMhz) + ".." + std::to_string(o.maxMhz) + ")");
+            else
+                problems.push_back("core offset " + std::to_string(r.nvmlMhz) + " MHz is outside the allowed range " +
+                                   std::to_string(o.minMhz) + ".." + std::to_string(o.maxMhz) + " MHz");
+            continue;
+        }
+        const ClockDomain d = r.domain;
+        const int ps = r.pstate, value = r.nvmlMhz, before = o.currentMhz;
+        Step s;
+        s.name = std::string("offset_") + domainName(d) + "_p" + std::to_string(ps);
+        s.before = offsetJson(d, before);
+        s.target = offsetJson(d, value);
+        s.write = [&backend, d, ps, value] { backend.setClockOffset(d, ps, value); };
+        auto check = [&backend, d, ps](int want) {
+            Verification v;
+            int got = backend.getClockOffset(d, ps).currentMhz;
+            v.readback = offsetJson(d, got);
+            if (got != want) {
+                v.ok = false;
+                v.message = std::string(domainName(d)) + " offset reads back " + std::to_string(got) +
+                            " (NVML MHz), expected " + std::to_string(want);
+            }
+            return v;
+        };
+        s.verify = [check, value] { return check(value); };
+        s.undo = [&backend, d, ps, before] { backend.setClockOffset(d, ps, before); };
+        s.verifyUndo = [check, before] { return check(before); };
+        offsetSteps.push_back(std::move(s));
+    }
+
+    if (!problems.empty()) {
+        Json pj = Json::array();
+        for (auto& p : problems) pj.push(p);
+        Json d = Json::object();
+        d.set("problems", pj);
+        throw validationError("request rejected before any write: " + problems.front() +
+                                  (problems.size() > 1 ? " (+" + std::to_string(problems.size() - 1) + " more)" : ""),
+                              d);
+    }
+
+    // Order matters for safety: a new lock (ceiling) is armed before the curve
+    // and offsets change, and a lock release happens only after them.
+    std::vector<Step> steps;
+    for (auto* group : {&powerSteps, &lockSetSteps, &curveSteps, &offsetSteps, &lockReleaseSteps})
+        for (auto& s : *group) steps.push_back(std::move(s));
+
+    Json result = Json::object();
+    result.set("dry_run", opt.dryRun);
+    Json warnJ = Json::array();
+    for (auto& w : warnings) warnJ.push(w);
+
+    Json stepsJ = Json::array();
+    if (opt.dryRun) {
+        for (auto& s : steps) {
+            Json sj = Json::object();
+            sj.set("name", s.name);
+            sj.set("before", s.before);
+            sj.set("target", s.target);
+            sj.set("status", "planned");
+            stepsJ.push(sj);
+        }
+        result.set("steps", stepsJ);
+        result.set("writes_performed", 0);
+        result.set("warnings", warnJ);
+        return result;
+    }
+
+    int writes = 0;
+    for (size_t i = 0; i < steps.size(); ++i) {
+        Step& s = steps[i];
+        Json sj = Json::object();
+        sj.set("name", s.name);
+        sj.set("before", s.before);
+        sj.set("target", s.target);
+
+        std::optional<NvtuneError> writeErr;
+        Verification v;
+        try {
+            ++writes;
+            s.write();
+            v = s.verify();
+        } catch (const NvtuneError& e) {
+            writeErr = e;
+        } catch (const std::exception& e) {
+            writeErr = NvtuneError(ExitCode::Error, "internal", e.what());
+        }
+
+        if (!writeErr && v.ok) {
+            sj.set("readback", v.readback);
+            sj.set("verified", v.verified);
+            if (!v.verified) warnJ.push(s.name + ": " + v.message);
+            sj.set("status", "applied");
+            stepsJ.push(sj);
+            continue;
+        }
+
+        // ---- failure: roll back this step and every earlier one, newest first.
+        sj.set("status", writeErr ? "write_failed" : "readback_mismatch");
+        sj.set("error", writeErr ? std::string(writeErr->what()) : v.message);
+        if (!writeErr) sj.set("readback", v.readback);
+        stepsJ.push(sj);
+
+        bool rollbackOk = true;
+        Json rb = Json::array();
+        for (size_t k = i + 1; k-- > 0;) {
+            Json rj = Json::object();
+            rj.set("name", steps[k].name);
+            rj.set("restore_to", steps[k].before);
+            if (k == i && writeErr) {
+                // The write call itself failed. If the setting still reads as
+                // before, the driver did not apply anything: no undo needed.
+                try {
+                    Verification pre = steps[k].verifyUndo();
+                    if (pre.ok && pre.verified) {
+                        rj.set("readback", pre.readback);
+                        rj.set("status", "unchanged");
+                        rb.push(rj);
+                        continue;
+                    }
+                } catch (const std::exception&) {
+                    // Fall through to an explicit undo.
+                }
+            }
+            try {
+                ++writes;
+                steps[k].undo();
+                Verification uv = steps[k].verifyUndo();
+                rj.set("readback", uv.readback);
+                rj.set("verified", uv.verified);
+                if (!uv.ok) {
+                    rollbackOk = false;
+                    rj.set("status", "restore_mismatch");
+                    rj.set("error", uv.message);
+                } else {
+                    rj.set("status", "restored");
+                }
+            } catch (const std::exception& e) {
+                rollbackOk = false;
+                rj.set("status", "restore_failed");
+                rj.set("error", e.what());
+            }
+            rb.push(rj);
+        }
+
+        Json detail = Json::object();
+        detail.set("failed_step", s.name);
+        detail.set("steps", stepsJ);
+        Json rbj = Json::object();
+        rbj.set("ok", rollbackOk);
+        rbj.set("steps", rb);
+        detail.set("rollback", rbj);
+        detail.set("warnings", warnJ);
+
+        if (!rollbackOk)
+            throw NvtuneError(ExitCode::RollbackFailed, "rollback_failed",
+                              "step '" + s.name + "' failed and the rollback did not fully succeed; GPU state is NOT "
+                              "the original - check detail.rollback and run 'nvtune status'",
+                              detail);
+        if (writeErr)
+            throw NvtuneError(writeErr->code, "write_failed",
+                              "step '" + s.name + "' failed (" + writeErr->what() + "); all changes were rolled back",
+                              detail);
+        throw NvtuneError(ExitCode::ReadbackMismatch, "readback_mismatch",
+                          "step '" + s.name + "': " + v.message + "; all changes were rolled back", detail);
+    }
+
+    result.set("steps", stepsJ);
+    result.set("writes_performed", writes);
+    result.set("warnings", warnJ);
+    return result;
+}
+
+// ---- apply file -----------------------------------------------------------
+
+namespace {
+
+void onlyKeys(const Json& obj, const std::string& where, std::initializer_list<const char*> allowed) {
+    if (!obj.isObject()) throw usageError(where + " must be a JSON object");
+    for (const auto& kv : obj.members()) {
+        bool ok = false;
+        for (const char* a : allowed) ok = ok || kv.first == a;
+        if (!ok) throw usageError("unknown key '" + kv.first + "' in " + where);
+    }
+}
+
+int64_t intField(const Json& obj, const std::string& key, const std::string& where, int64_t lo, int64_t hi) {
+    const Json& v = obj.get(key);
+    int64_t x;
+    try {
+        x = v.asInt();
+    } catch (const std::exception&) {
+        throw usageError(where + "." + key + " must be an integer");
+    }
+    if (x < lo || x > hi) throw usageError(where + "." + key + " is out of representable range");
+    return x;
+}
+
+}  // namespace
+
+Plan parseApplyFile(const Json& doc) {
+    onlyKeys(doc, "apply file", {"nvtune_apply", "comment", "power", "offsets", "lock", "curve"});
+    if (!doc.has("nvtune_apply") || !doc.get("nvtune_apply").isInt() || doc.get("nvtune_apply").asInt() != 1)
+        throw usageError("apply file must contain \"nvtune_apply\": 1");
+
+    Plan plan;
+    constexpr int64_t i32min = std::numeric_limits<int32_t>::min(), i32max = std::numeric_limits<int32_t>::max();
+
+    if (const Json* p = doc.find("power")) {
+        onlyKeys(*p, "power", {"percent", "mw", "default"});
+        if (p->size() != 1) throw usageError("power must have exactly one of percent / mw / default");
+        if (p->has("percent")) {
+            if (!p->get("percent").isNumber()) throw usageError("power.percent must be a number");
+            plan.powerPercent = p->get("percent").asDouble();
+        } else if (p->has("mw")) {
+            plan.powerMw = static_cast<uint32_t>(intField(*p, "mw", "power", 1, 0xFFFFFFFFll));
+        } else {
+            if (!p->get("default").isBool() || !p->get("default").asBool())
+                throw usageError("power.default must be true");
+            plan.powerDefault = true;
+        }
+    }
+
+    if (const Json* o = doc.find("offsets")) {
+        onlyKeys(*o, "offsets", {"core_mhz", "mem_mhz", "mem_nvml_mhz", "pstate"});
+        int ps = o->has("pstate") ? static_cast<int>(intField(*o, "pstate", "offsets", 0, 15)) : 0;
+        if (o->has("mem_mhz") && o->has("mem_nvml_mhz"))
+            throw usageError("offsets: give mem_mhz or mem_nvml_mhz, not both");
+        if (o->has("core_mhz"))
+            plan.offsets.push_back({ClockDomain::Core, ps, static_cast<int>(intField(*o, "core_mhz", "offsets", -100000, 100000))});
+        if (o->has("mem_mhz"))
+            plan.offsets.push_back(
+                {ClockDomain::Mem, ps, memNvmlFromDisplay(static_cast<int>(intField(*o, "mem_mhz", "offsets", -100000, 100000)))});
+        if (o->has("mem_nvml_mhz"))
+            plan.offsets.push_back({ClockDomain::Mem, ps, static_cast<int>(intField(*o, "mem_nvml_mhz", "offsets", -200000, 200000))});
+        if (plan.offsets.empty()) throw usageError("offsets has no core_mhz / mem_mhz / mem_nvml_mhz");
+    }
+
+    if (const Json* l = doc.find("lock")) {
+        if (l->isString()) {
+            if (l->asString() != "release") throw usageError("lock must be \"release\" or {min_mhz, max_mhz}");
+            plan.lock = LockAction::Release;
+        } else {
+            onlyKeys(*l, "lock", {"min_mhz", "max_mhz"});
+            plan.lock = LockAction::Set;
+            plan.lockMinMhz = static_cast<uint32_t>(intField(*l, "min_mhz", "lock", 0, 100000));
+            plan.lockMaxMhz = static_cast<uint32_t>(intField(*l, "max_mhz", "lock", 0, 100000));
+        }
+    }
+
+    if (const Json* c = doc.find("curve")) {
+        onlyKeys(*c, "curve", {"points", "reset_others", "allow_nonmonotonic"});
+        if (c->has("reset_others")) {
+            if (!c->get("reset_others").isBool()) throw usageError("curve.reset_others must be a boolean");
+            plan.curveResetOthers = c->get("reset_others").asBool();
+        }
+        if (c->has("allow_nonmonotonic")) {
+            if (!c->get("allow_nonmonotonic").isBool()) throw usageError("curve.allow_nonmonotonic must be a boolean");
+            plan.allowNonMonotonic = c->get("allow_nonmonotonic").asBool();
+        }
+        if (c->has("points")) {
+            const Json& pts = c->get("points");
+            if (!pts.isArray()) throw usageError("curve.points must be an array");
+            for (size_t i = 0; i < pts.size(); ++i) {
+                const Json& p = pts.at(i);
+                std::string where = "curve.points[" + std::to_string(i) + "]";
+                onlyKeys(p, where, {"voltage_uv", "index", "offset_khz"});
+                if (p.has("voltage_uv") == p.has("index")) throw usageError(where + " needs exactly one of voltage_uv / index");
+                if (!p.has("offset_khz")) throw usageError(where + " needs offset_khz");
+                CurveEdit e;
+                if (p.has("index")) e.index = static_cast<int>(intField(p, "index", where, 0, 254));
+                else e.voltageUv = static_cast<uint32_t>(intField(p, "voltage_uv", where, 0, 0xFFFFFFFFll));
+                e.offsetKhz = static_cast<int32_t>(intField(p, "offset_khz", where, i32min, i32max));
+                plan.curveEdits.push_back(e);
+            }
+        }
+        if (plan.curveEdits.empty() && !plan.curveResetOthers)
+            throw usageError("curve has no points and reset_others is not true");
+    }
+
+    if (plan.empty()) throw usageError("apply file contains nothing to apply");
+    return plan;
+}
+
+}  // namespace nvtune
