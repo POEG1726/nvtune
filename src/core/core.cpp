@@ -146,6 +146,13 @@ PointRange pointOffsetRange(IGpuBackend& backend, const Options& opt) {
     return {o.minMhz * 1000, o.maxMhz * 1000, "assumed_equal_to_nvml_core_offset_range_p0"};
 }
 
+// Blackwell effective frequencies sit on a 15 MHz grid (617.42: floored,
+// residual -3..-10 MHz on the target), so effective offsets are compared with
+// a tolerance of strictly less than one bin.
+constexpr int64_t kGridTolKhz = 15000;
+
+static bool withinGridBin(int64_t a, int64_t b) { return (a > b ? a - b : b - a) < kGridTolKhz; }
+
 int64_t pointBaseKhz(const VfPoint& p) {
     if (p.baseFreqKhz) return static_cast<int64_t>(*p.baseFreqKhz);
     return static_cast<int64_t>(p.freqKhz) - p.offsetKhz;
@@ -228,13 +235,14 @@ Json buildCurveReport(IGpuBackend& backend, const Options& opt) {
     }
 
     const int64_t globalKhz = globalMhz ? static_cast<int64_t>(*globalMhz) * 1000 : 0;
-    // Blackwell effective frequencies sit on a 15 MHz grid (617.42: floored,
-    // residual -3..-10 MHz on the target), so residuals are compared with a
-    // tolerance of strictly less than one bin.
-    constexpr int64_t kTolKhz = 15000;
-    auto near = [](int64_t a, int64_t b) { return (a > b ? a - b : b - a) < kTolKhz; };
-    int editable = 0;
+    const int64_t kTolKhz = kGridTolKhz;
+    auto near = withinGridBin;
+    int editable = 0, editableOffsetIsGlobal = 0;
     int compared = 0, equalGlobal = 0, equalZero = 0, offsetIsGlobal = 0;
+    // Points whose effective frequency is not base + point offset (and, on a
+    // stacking driver, not base + point + global either): clamped by the driver.
+    Json clampedPoints = Json::array();
+    int unclampedOffsetIsGlobal = 0;
     int64_t residMin = std::numeric_limits<int64_t>::max(), residMax = std::numeric_limits<int64_t>::min();
     int64_t maxTotal = std::numeric_limits<int64_t>::min();
     Json points = Json::array();
@@ -251,7 +259,10 @@ Json buildCurveReport(IGpuBackend& backend, const Options& opt) {
         pj.set("base_voltage_uv", optJson(p.baseVoltageUv));
         pj.set("tuple_offset_freq_khz", optJson(p.tupleOffsetFreqKhz));
         pj.set("tuple_offset_voltage_uv", optJson(p.tupleOffsetVoltageUv));
-        if (p.editable) ++editable;
+        if (p.editable) {
+            ++editable;
+            if (globalMhz && p.offsetKhz == globalKhz) ++editableOffsetIsGlobal;
+        }
         if (p.baseFreqKhz) {
             // residual = what remains of the effective frequency after base and
             // the point's own offset are removed. If offsets stack, it equals
@@ -265,9 +276,24 @@ Json buildCurveReport(IGpuBackend& backend, const Options& opt) {
                 residMin = std::min(residMin, resid);
                 residMax = std::max(residMax, resid);
                 maxTotal = std::max(maxTotal, total);
-                if (globalMhz && near(resid, globalKhz)) ++equalGlobal;
-                if (near(resid, 0)) ++equalZero;
-                if (globalMhz && p.offsetKhz == globalKhz) ++offsetIsGlobal;
+                const bool residGlobal = globalMhz && near(resid, globalKhz);
+                const bool residZero = near(resid, 0);
+                if (residGlobal) ++equalGlobal;
+                if (residZero) ++equalZero;
+                if (globalMhz && p.offsetKhz == globalKhz) {
+                    ++offsetIsGlobal;
+                    if (residZero) ++unclampedOffsetIsGlobal;
+                }
+                if (!residZero && !(residGlobal && globalKhz != 0)) {
+                    pj.set("clamped", true);
+                    Json cj = Json::object();
+                    cj.set("index", p.index);
+                    cj.set("voltage_uv", p.voltageUv);
+                    cj.set("offset_khz", p.offsetKhz);
+                    cj.set("effective_offset_khz", total);
+                    cj.set("residual_khz", resid);
+                    clampedPoints.push(cj);
+                }
             }
         }
         points.push(pj);
@@ -300,6 +326,14 @@ Json buildCurveReport(IGpuBackend& backend, const Options& opt) {
         st.set("points_residual_zero", equalZero);
         st.set("points_offset_equals_global", offsetIsGlobal);
         st.set("max_total_offset_khz", maxTotal);
+        const int clamped = static_cast<int>(clampedPoints.size());
+        const int unclamped = compared - clamped;
+        st.set("points_clamped", clamped);
+        st.set("clamped_points", clampedPoints);
+        // NVML returns the last value written through the global interface;
+        // on 617.42 curve writes do not update it (feedback_02).
+        const bool readingMatches = globalMhz && editableOffsetIsGlobal == editable;
+        st.set("global_reading_matches_points", globalMhz ? Json(readingMatches) : Json());
         // verdict: stable machine-readable code; interpretation: prose.
         std::string verdict, interp;
         if (!globalMhz) {
@@ -308,23 +342,31 @@ Json buildCurveReport(IGpuBackend& backend, const Options& opt) {
         } else if (globalKhz == 0) {
             verdict = "global_zero";
             interp = "global offset is 0; set a non-zero global offset to test stacking";
-        } else if (offsetIsGlobal == compared && equalZero == compared) {
-            verdict = "global_is_per_point";
-            interp = "every point offset equals the NVML global reading and freq = base + point_offset "
-                     "(within one 15 MHz bin): the global offset and the per-point offsets are the same data, "
-                     "not two stacked layers";
         } else if (equalGlobal == compared) {
             verdict = "additive";
             interp = "additive: freq = base + point_offset + global_offset on every compared point "
                      "(within one 15 MHz bin)";
-        } else if (equalZero == compared) {
-            verdict = "point_only";
-            interp = "global offset not visible in curve status: freq = base + point_offset "
-                     "(within one 15 MHz bin), point offsets differ from the global reading";
-        } else {
+        } else if (unclamped == 0 || clamped > unclamped) {
             verdict = "mixed";
-            interp = "mixed: inspect per-point residual_khz (possible clamping at the top of the curve or base drift)";
+            interp = "mixed: most points run neither at base + point_offset nor at base + point_offset + "
+                     "global_offset; inspect per-point residual_khz (clamping or base drift)";
+        } else if (offsetIsGlobal == compared && unclampedOffsetIsGlobal == unclamped) {
+            verdict = "global_is_per_point";
+            interp = "every point offset equals the NVML global reading and freq = base + point_offset "
+                     "(within one 15 MHz bin): the global offset and the per-point offsets are the same data, "
+                     "not two stacked layers";
+        } else {
+            verdict = "point_only";
+            interp = "freq = base + point_offset (within one 15 MHz bin); the global offset adds nothing on top";
+            if (!readingMatches)
+                interp += ". The NVML global reading (" + std::to_string(*globalMhz) +
+                          " MHz) is not what the points hold: on 617.42 it is the last value written through "
+                          "the global interface, and curve writes do not update it - the point offsets are "
+                          "authoritative";
         }
+        if (clamped)
+            interp += "; " + std::to_string(clamped) +
+                      " point(s) store an offset they do not run at (clamped by the driver, see clamped_points)";
         st.set("verdict", verdict);
         st.set("interpretation", interp);
     }
@@ -389,6 +431,10 @@ Json buildStatus(IGpuBackend& backend, const DeviceInfo& dev, const Options& opt
         }
         Json oj = Json::object();
         oj.set("mem_unit_note", "mem.mhz = nvml_mhz / 2 (mVolt+/Afterburner scale)");
+        oj.set("core_note",
+               "core.mhz is the last value written through the NVML global offset interface. On 5090 / 617.42 "
+               "that write sets every curve point, but later curve writes do not update this reading; the "
+               "curve point offsets (curve.offset_khz_min/max, 'nvtune curve get') are what the GPU runs");
         oj.set("pstates", offs);
         out.set("offsets", oj);
     } catch (const std::exception& e) {
@@ -415,14 +461,20 @@ Json buildStatus(IGpuBackend& backend, const DeviceInfo& dev, const Options& opt
     try {
         VfCurve c = backend.getCurve();
         Json cj = Json::object();
-        int editable = 0, nonzero = 0;
+        int editable = 0, nonzero = 0, clamped = 0;
         uint32_t vmin = 0, vmax = 0;
+        int32_t omin = 0, omax = 0;
         for (const auto& p : c.points) {
             if (!p.editable) continue;
             if (editable == 0 || p.voltageUv < vmin) vmin = p.voltageUv;
             if (editable == 0 || p.voltageUv > vmax) vmax = p.voltageUv;
+            if (editable == 0 || p.offsetKhz < omin) omin = p.offsetKhz;
+            if (editable == 0 || p.offsetKhz > omax) omax = p.offsetKhz;
             ++editable;
             if (p.offsetKhz != 0) ++nonzero;
+            if (p.baseFreqKhz &&
+                !withinGridBin(static_cast<int64_t>(p.freqKhz) - *p.baseFreqKhz - p.offsetKhz, 0))
+                ++clamped;
         }
         cj.set("status_layout", c.statusLayout);
         cj.set("point_count", static_cast<int>(c.points.size()));
@@ -430,6 +482,11 @@ Json buildStatus(IGpuBackend& backend, const DeviceInfo& dev, const Options& opt
         cj.set("editable_voltage_min_uv", vmin);
         cj.set("editable_voltage_max_uv", vmax);
         cj.set("nonzero_offset_points", nonzero);
+        cj.set("offset_khz_min", omin);
+        cj.set("offset_khz_max", omax);
+        // Points whose freq is not base + offset (driver clamp, or a stacking
+        // global layer); details in 'nvtune curve get' -> analysis.stacking.
+        cj.set("points_not_at_base_plus_offset", c.baseSupported ? Json(clamped) : Json());
         try {
             PointRange r = pointOffsetRange(backend, opt);
             Json rj = Json::object();
@@ -542,7 +599,13 @@ Json curveOffsetsJson(const VfCurve& c, const std::map<int, int32_t>& offs) {
     return a;
 }
 
-Verification verifyCurve(IGpuBackend& b, const std::map<int, int32_t>& expected) {
+// Reads back the per-point control block (offsets must equal `expected`) and,
+// for the points in `checkEffective`, the effective frequency: the driver can
+// store an offset it does not apply (617.42 stores +1500 MHz but runs the
+// point at +1000 MHz, feedback_02), so a matching control block alone is not
+// proof that the curve is what was asked for.
+Verification verifyCurve(IGpuBackend& b, const std::map<int, int32_t>& expected,
+                         const std::set<int>& checkEffective = {}) {
     Verification v;
     VfCurve now = b.getCurve();
     Json mism = Json::array();
@@ -562,9 +625,56 @@ Verification verifyCurve(IGpuBackend& b, const std::map<int, int32_t>& expected)
         v.ok = false;
         v.message = std::to_string(mism.size()) + " curve point(s) read back different from the requested offset";
         v.readback = mism;
-    } else {
-        v.readback = Json("all " + std::to_string(expected.size()) + " editable points match");
+        return v;
     }
+    std::string text = "all " + std::to_string(expected.size()) + " editable points match";
+    if (checkEffective.empty()) {
+        v.readback = Json(text);
+        return v;
+    }
+
+    // Effective check. Accepted: freq = base + offset (within one 15 MHz bin),
+    // or base + offset + NVML global offset (a driver where the two stack).
+    std::optional<int64_t> globalKhz;
+    try {
+        globalKhz = static_cast<int64_t>(b.getClockOffset(ClockDomain::Core, 0).currentMhz) * 1000;
+    } catch (const std::exception&) {
+        // Only the per-point model can be checked.
+    }
+    Json clamped = Json::array();
+    int checked = 0;
+    for (const auto& p : now.points) {
+        if (!checkEffective.count(p.index) || !p.baseFreqKhz) continue;
+        ++checked;
+        const int64_t effective = static_cast<int64_t>(p.freqKhz) - *p.baseFreqKhz;
+        const int64_t resid = effective - p.offsetKhz;
+        if (withinGridBin(resid, 0) || (globalKhz && *globalKhz != 0 && withinGridBin(resid, *globalKhz))) continue;
+        Json c = Json::object();
+        c.set("index", p.index);
+        c.set("voltage_uv", p.voltageUv);
+        c.set("offset_khz", p.offsetKhz);
+        c.set("base_freq_khz", *p.baseFreqKhz);
+        c.set("freq_khz", p.freqKhz);
+        c.set("effective_offset_khz", effective);
+        clamped.push(c);
+    }
+    if (clamped.size()) {
+        v.ok = false;
+        v.message = std::to_string(clamped.size()) +
+                    " curve point(s) store the requested offset but do not run at base + offset "
+                    "(effective offset differs by one 15 MHz bin or more; the driver clamps it, "
+                    "e.g. at +1000 MHz on 617.42)";
+        Json r = Json::object();
+        r.set("control_block", text);
+        r.set("clamped_points", clamped);
+        v.readback = r;
+        return v;
+    }
+    if (checked == 0)
+        text += "; effective frequency not checked (driver returned no V3 base tuple)";
+    else
+        text += "; " + std::to_string(checked) + " written point(s) run at base + offset";
+    v.readback = Json(text);
     return v;
 }
 
@@ -886,18 +996,43 @@ Json executePlan(IGpuBackend& backend, const Plan& plan, const Options& opt) {
             }
         }
 
+        // A widened --point-range-khz lets the driver store offsets it does not
+        // apply: on 617.42 the effective offset stops at the NVML core range
+        // (+1000 MHz, feedback_02). Say so before the write; the effective
+        // check after the write rolls such a request back.
+        if (range && range->source == std::string("cli_override")) {
+            try {
+                OffsetInfo g = backend.getClockOffset(ClockDomain::Core, 0);
+                int beyond = 0;
+                for (const auto& kv : target)
+                    if (kv.second > g.maxMhz * 1000 || kv.second < g.minMhz * 1000) ++beyond;
+                if (beyond)
+                    warnings.push_back(std::to_string(beyond) + " point offset(s) are outside the NVML core offset range " +
+                                       std::to_string(g.minMhz) + ".." + std::to_string(g.maxMhz) +
+                                       " MHz: the driver stores such offsets but the effective frequency stays "
+                                       "within that range (617.42), so the write is expected to be rolled back "
+                                       "(exit 5)");
+            } catch (const std::exception&) {
+                // No reference range; the effective check still applies.
+            }
+        }
+
         if (!target.empty() && problems.empty()) {
             std::map<int, int32_t> changedBefore;
             for (const auto& kv : target) changedBefore[kv.first] = before[kv.first];
             std::map<int, int32_t> expectedAfter = before;
             for (const auto& kv : target) expectedAfter[kv.first] = kv.second;
+            std::set<int> written;
+            for (const auto& kv : target) written.insert(kv.first);
 
             Step s;
             s.name = "curve";
             s.before = curveOffsetsJson(curve, changedBefore);
             s.target = curveOffsetsJson(curve, target);
             s.write = [&backend, target] { backend.setCurveOffsets(target); };
-            s.verify = [&backend, expectedAfter] { return verifyCurve(backend, expectedAfter); };
+            // The undo is checked on the control block only: the original
+            // curve may itself hold offsets the driver does not apply.
+            s.verify = [&backend, expectedAfter, written] { return verifyCurve(backend, expectedAfter, written); };
             s.undo = [&backend, before] { backend.setCurveOffsets(before); };
             s.verifyUndo = [&backend, before] { return verifyCurve(backend, before); };
             curveSteps.push_back(std::move(s));

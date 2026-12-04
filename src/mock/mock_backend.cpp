@@ -120,7 +120,8 @@ VfCurve MockBackend::getCurve() {
         p.editable = m.editable;
         p.voltageUv = m.voltageUv;
         p.offsetKhz = m.offsetKhz;
-        int64_t eff = static_cast<int64_t>(m.baseKhz) + m.offsetKhz + globalKhz;
+        const int32_t applied = effectiveOffsetCapKhz ? std::min(m.offsetKhz, *effectiveOffsetCapKhz) : m.offsetKhz;
+        int64_t eff = static_cast<int64_t>(m.baseKhz) + applied + globalKhz;
         if (quantize15 && eff > 7000) eff = (eff - 7000) / 15000 * 15000 + 7000;
         p.freqKhz = static_cast<uint32_t>(std::max<int64_t>(eff, 0));
         if (v3Layout) {

@@ -6,6 +6,12 @@ nvtune 的写入路径只在模拟后端上测过。本清单的目的有两个�
 
 **已完成的部分（feedback_01，2026-12-04，0.1.0 只读）**：第 1.1 节的设备、曲线结构、点数、锁表、锁频范围、电压读数都已在目标机上确认，结果见 interfaces.md §5。最重要的发现是：mVolt+ 的全局 +850 在曲线控制块里表现为每个可编辑点 `offset_khz=850000`，即**全局偏移和逐点偏移是同一份数据**，不是两层叠加。原第 4 节“叠加测试”因此改成了“写入方向测试”（第 4 节）。
 
+**已完成的部分（feedback_02，2026-12-04，0.2.0 写入）**：第 1.3、2.1、2.2、3.1、3.4、3.5、4、5、6 节已在空载下跑过，全部符合预期。另有两个发现，已在 0.2.1 处理：
+- 点偏移超过 +1000 MHz 时，驱动照原值存下，但生效频率仍封在 +1000（第 3.5 节）。0.2.0 只比较控制块，所以报成功；0.2.1 写完还比较生效频率，这种情况撤回并返回 5。
+- NVML 的全局核心偏移读数不跟随曲线：`curve reset` 后仍读 100（第 4 节 (3)）。
+
+0.2.1 需要复查的只有第 3.1、3.5、4 节，见第 8 节。
+
 每一步都给出命令、要看的字段和通过标准。请把输出原样存档（建议每条命令都 `| Tee-Object` 到日志），不通过时附上完整 JSON。
 
 ## 0. 约定与准备
@@ -116,13 +122,23 @@ mVolt+ --status          # 同一时刻的对照
 & $nv curve get > curve_r60.json
 ```
 
-- 退出码 0，`steps[0].readback` 写着“all N editable points match”。
+- 退出码 0，`steps[0].readback` 写着“all N editable points match; M written point(s) run at base + offset”（0.2.1 起，后半句表示写过的点生效频率也对得上）。
 - 区段内（850–900 mV）各点 `offset_khz = 60000`，`freq_khz` 比基线高约 60 MHz（按 15 MHz 网格取整，`residual_khz` 在 −15000 到 0 之间）。
 - 区段以上：`curve_auto_raised` 列出的点被抬到区段最高点的预测频率，其余点不变；区段以下各点不变。`analysis.monotonic = true`。
-- 如果退出码是 5：说明驱动没按原值保存。看 `error.detail.steps[0].readback` 里驱动实际存的值（interfaces.md §6 第 2 条），并确认 `rollback.ok = true`、曲线已恢复。
+- 如果退出码是 5：要么驱动没按原值保存（`error.detail.steps[0].readback` 是不一致的点和驱动实际存的值，interfaces.md §6 第 2 条），要么存了但没按 base + offset 运行（readback 里有 `clamped_points`，列出每个点实际生效的 `effective_offset_khz`）。两种情况都确认 `rollback.ok = true`、曲线已恢复。
 - 再跑 `status`，记录 P0 的 `core.mhz` 是否被这次逐点写入改变（§6 第 3 条）。
 
-对照：`& $nv curve set --from-uv 850000 --to-uv 900000 --offset-khz 60000 --no-raise-above` 应当被拒（退出码 4，non-monotonic），什么都不写。
+对照（关闭自动抬高）：
+
+```powershell
+& $nv curve reset
+& $nv curve set --from-uv 850000 --to-uv 900000 --offset-khz 60000 --no-raise-above    # 期望 0
+& $nv curve reset
+& $nv curve set --from-uv 850000 --to-uv 900000 --offset-khz 120000 --no-raise-above   # 期望 4
+& $nv --dry-run curve set --from-uv 850000 --to-uv 900000 --offset-khz 120000          # 期望 0，curve_auto_raised 含 910 mV 的点
+```
+
+`--no-raise-above` 只在区段上方的点会低于区段最高点时才拒绝。目标机原厂曲线 900 mV 是 2002 MHz，910 mV 是 2092 MHz：+60 后是 2062，仍低于 2092，所以接受是对的（feedback_02；0.2.0 的清单把这条写成了 4，是清单写错了）。+120 后是 2122，高于 2092，所以应当被拒（4，non-monotonic），什么都不写；不加 `--no-raise-above` 时，910 mV 的点会被抬到 +30 MHz。
 
 单点写入同样要测一次：`& $nv curve set --point V=15000`。单独抬高一个中间点通常会高过它上面那个点，nvtune 会拒绝（退出码 4），这是预期行为；如果 I 和 I+1 之间的间隔大于 15 MHz，则会成功，两种结果都记录下来。
 
@@ -182,7 +198,11 @@ mVolt+ --status          # 同一时刻的对照
 & $nv curve reset
 ```
 
-每次记录退出码和读回值：0 表示驱动接受；5 表示被驱动截断（读回值就是截断值）；7 表示被驱动拒绝。正向测试会让 I0 高于后面的点，所以必须加 `--allow-nonmonotonic`。只读回、不加负载。
+每次记录退出码和读回值：0 表示驱动接受，并且这个点确实按 base + offset 运行；5 表示被驱动截断，已撤回。截断有两种：一种是控制块里存的值就被改了（readback 是驱动存的值）；另一种是值照原样存下，但生效频率没有跟上（readback 里有 `clamped_points`，`effective_offset_khz` 就是实际生效的偏移）。7 表示被驱动拒绝。正向测试会让 I0 高于后面的点，所以必须加 `--allow-nonmonotonic`。只读回、不加负载。
+
+feedback_02 实测（0.2.0）：控制块里正负值都照原样存下；正向的生效偏移封在 +1000（点 0 写 +1500，生效 +997；点 70 写 +1200，生效 +997）。负向那三次没有读生效频率。点 0 的原厂频率只有 180 MHz，偏移 −1500 以后算出来是负数，0.2.1 很可能对这三次都返回 5，请记录各点的 `effective_offset_khz`。
+
+`--point-range-khz` 只放宽 nvtune 自己的检查。超过 NVML 核心偏移范围（±1000 MHz）的值，驱动会存下，但不会生效。dry-run 时会给出警告，实际写入会被撤回（5）。
 
 ## 4. 写入方向测试（全局 ↔ 逐点）
 
@@ -198,6 +218,10 @@ feedback_01 已经确认两者是同一份数据（interfaces.md §5 第 4 条�
 & $nv status > dir_3.json             # (3) P0 core.mhz 变成 0 了吗？
 & $nv offset --core 0
 ```
+
+feedback_02 的结果：(1) 是；(2) 仍是 100；(3) **仍是 100**，要等 `offset --core 0` 才回到 0。所以 NVML 的全局读数只是“最近一次全局写入的值”，曲线写入不会更新它。0.2.1 起：
+- `status` 的 `offsets.core_note` 写明了这一点，并在 `curve` 下给出 `offset_khz_min` / `offset_khz_max`。
+- `curve get` 的 `analysis.stacking.global_reading_matches_points` 为 `false`。这种情况下 verdict 不会判为 `global_is_per_point`，而是 `point_only`，`interpretation` 会说明 NVML 读数已经过时。
 
 另外确认 nvtune 会拒绝把两者放进同一个请求：
 
@@ -248,16 +272,42 @@ mVolt+ --status
 |---|---|---|---|
 | 1.1 | 设备 / 范围 / 曲线结构 / 锁表 | 已确认（feedback_01） | 换驱动后复查 |
 | 1.2 | 非管理员下读不出的项目 | | |
-| 2.1 | `offset --core 100` 后各点 `offset_khz` 是否都 = 100000 | | |
-| 2.2 | 显存 2 倍关系（mVolt+ 显示值） | | |
-| 3.1 | 区段写入读回、自动抬高的点数、写后 NVML P0 读数 | | |
-| 3.1 | 单点写入（被拒 / 成功） | | |
+| 1.3 | dry-run 不写 | 通过（feedback_02） | |
+| 2.1 | `offset --core 100` 后各点 `offset_khz` 是否都 = 100000 | 是（feedback_02） | |
+| 2.2 | 显存 2 倍关系（mVolt+ 显示值） | 成立（feedback_02） | +500 显示，NVML 1000 |
+| 3.1 | 区段写入读回、自动抬高的点数、写后 NVML P0 读数 | 通过（feedback_02） | 0.2.1 复查 readback 文字 |
+| 3.1 | `--no-raise-above` +60 接受 / +120 拒绝 | +60 接受（feedback_02） | +120 待 0.2.1 |
+| 3.1 | 单点写入（被拒 / 成功） | 成功（feedback_02） | |
 | 3.2 | 控制块偏移粒度 | | |
 | 3.3 | 锁频负载下的频率 / 电压（有点偏移 vs 无点偏移） | | |
-| 3.5 | 点偏移负向极限 / 正向极限（能否超过 +1000） | | |
-| 4 | 写入方向 (1)(2)(3) | | |
-| 4 | 全局 + 曲线同一请求被拒 | | |
-| 6 | reset-stock 后与基线一致 | | |
+| 3.4 | 制造凹坑被拒 | 通过（feedback_02） | |
+| 3.5 | 正向极限 | 控制块照存，生效封在 +1000（feedback_02） | 0.2.1 应返回 5 |
+| 3.5 | 负向极限 | 控制块照存（feedback_02） | 生效值待 0.2.1 |
+| 4 | 写入方向 (1)(2)(3) | 是 / 100 / 100（feedback_02） | NVML 读数不跟随曲线 |
+| 4 | 全局 + 曲线同一请求被拒 | 通过（feedback_02） | |
+| 5 | 超范围 apply 被拒 | 通过（feedback_02） | |
+| 6 | reset-stock 后与基线一致 | 通过（feedback_02） | |
 | 6 | 驱动重启后曲线偏移是否残留 | | |
 
-这些结果回填到 interfaces.md §6 之后，再决定是否把点偏移范围的默认值从“等于全局范围”改成实测值。
+这些结果回填到 interfaces.md §6 之后，再决定是否把点偏移范围的默认值从“等于全局范围”改成实测值。feedback_02 的结论是维持现状：+1000 就是生效上限。
+
+## 8. 0.2.1 复查（空载，只读回）
+
+```powershell
+& $nv version                                                                     # 0.2.1
+& $nv reset-stock --power-default
+& $nv curve set --from-uv 850000 --to-uv 900000 --offset-khz 60000                  # 0；readback 含 "run at base + offset"
+& $nv curve reset
+& $nv curve set --from-uv 850000 --to-uv 900000 --offset-khz 120000 --no-raise-above   # 4
+& $nv --point-range-khz -1000000,3000000 curve set --index I0=1000000 --allow-nonmonotonic   # 0
+& $nv curve reset
+& $nv --point-range-khz -1000000,3000000 --dry-run curve set --index I0=1500000 --allow-nonmonotonic   # 0，warnings 含 "NVML core offset range"
+& $nv --point-range-khz -1000000,3000000 curve set --index I0=1500000 --allow-nonmonotonic   # 5，clamped_points[0].effective_offset_khz ≈ 997000，rollback.ok
+& $nv --point-range-khz -3000000,1000000 curve set --index I0=-1500000              # 记录退出码和 effective_offset_khz
+& $nv curve get                                                                   # I0 的 offset_khz 应已回到 0
+& $nv offset --core 100
+& $nv curve reset
+& $nv curve get                 # stacking.verdict = point_only，global_reading_matches_points = false
+& $nv status                    # offsets.core_note 存在；curve.offset_khz_max = 0
+& $nv reset-stock --power-default
+```

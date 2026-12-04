@@ -246,19 +246,41 @@ Select-String -Path src\win\*.cpp -Pattern '"nvml[A-Za-z]*(Set|Reset)[A-Za-z]*"|
 
 - 同一个请求里不能既改全局核心偏移又改曲线点（`apply` 文件里同时有 `offsets.core_mhz` 和 `curve`），否则后写的会覆盖先写的，回滚时也会互相覆盖。这种请求在写入前被拒（退出码 4）。唯一例外是 `reset-stock` 的形状：核心偏移全部归 0、曲线全部归 0，两种顺序结果都一样。
 - 多步请求在全部步骤完成后会把每一步重新读回一次（`final_check`）。如果某一步的结果被后面的步骤改掉了，整个请求回滚并报 `readback_mismatch`（退出码 5）。
-- `curve reset` 把每个点归 0，在这台机器上等同于把全局核心偏移清掉（NVML 读数是否跟着变成 0 待验证）。
+- `curve reset` 把每个点归 0，在这台机器上等同于把全局核心偏移清掉；但 NVML 读数不会跟着变成 0（feedback_02，见 §5a 第 1 条）。
 - 点偏移是**绝对值**。在全局 +850 的状态下执行 `curve set --from-uv … --offset-khz 120000`，区段内的点会从 +850 MHz 降到 +120 MHz；区段下面仍是 +850 的点会比区段高，单调性检查会拒绝。分段扫描应当从 `curve reset`（或 `reset-stock`）后的零基线开始，或者把整条曲线都写成逐点值。
+
+## 5a. 目标机写入验证已确认（feedback_02，2026-12-04）
+
+来源：调用方在目标机上用 nvtune 0.2.0（SHA-256 `4c2b24d6…baeb0`）在空载下跑了 target_validation.md 的写入步骤。以下我已对照日志复核。
+
+1. **写入方向**：`offset --core 100` 之后，127 个点都读到 `offset_khz=100000`，mVolt+ 也显示 +100。所以是 NVML 设全局偏移时由驱动写进每个点（§5 第 4 条的 (a)）。反过来不成立：区段写入和 `curve reset` 之后，NVML P0 仍读 100，要等 `offset --core 0` 才变回 0。**NVML 的全局读数只是“最近一次全局写入的值”**，不代表当前曲线。（原 §6 第 3 条）
+2. **点偏移的生效上限是 +1000 MHz**：用 `--point-range-khz` 放宽后，驱动接受 +1100 / +1500 / +2000 和 −1500 / −2000 / −2500，控制块原样读回。但生效频率只加到 +1000：点 0（base 180）写 +1500，freq 1177（+997）；点 70（base 1830）写 +1200，freq 2827（+997）。负向时的生效频率没有测。（原 §6 第 1 条正向部分）
+3. **显存 2 倍关系成立**：mVolt+ 显示 +500，NVML 读到 1000，`mem_p0` 从 14001 变成 14501。（原 §6 第 9 条）
+4. 范围校验、单调性拒绝、同一请求里全局 + 曲线被拒、超范围 apply 被拒、dry-run 不写、`reset-stock`，都和模拟后端上的行为一致。
+
+**对 nvtune 的影响（0.2.1 起）：**
+
+- 曲线写入后的读回不再只比较控制块。凡是这次写过的点，还要比较生效频率：`freq − base` 和点偏移的差必须小于一档（15 MHz）。如果驱动叠加全局偏移，差值也可以等于全局偏移。不满足的点列在 `steps[].readback.clamped_points`（含 `effective_offset_khz`），整个请求撤回，退出码 5。撤回本身只比较控制块，因为原来的曲线里可能本来就有不生效的值。
+- `--point-range-khz` 放宽到 NVML 核心偏移范围以外时，写入前给出警告（dry-run 也会给）：驱动会存，但不会生效。
+- `curve get` 的 `analysis.stacking`：
+  - 每个点在需要时标 `clamped: true`，并新增 `points_clamped`、`clamped_points`。
+  - verdict 只用没被截断的点来判断。
+  - 新增 `global_reading_matches_points`；只要 NVML 读数和点偏移不一致，就不会判为 `global_is_per_point`。
+- `status`：
+  - `offsets.core_note` 说明 NVML 核心偏移是“最近一次全局写入”。
+  - `curve` 下新增 `offset_khz_min/max` 和 `points_not_at_base_plus_offset`。
+- 点偏移范围的默认值维持“等于 NVML P0 核心偏移范围（±1000 MHz）”。正向上限已经实测确认。
 
 ## 6. 未确认
 
 下面这些仍没有在目标机（RTX 5090 / 驱动 617.42 / VBIOS 98.02.2e.00.b1）上验证。代码按“可能不成立”处理，[target_validation.md](target_validation.md) 里有对应的验证步骤。
 
-1. **点偏移本身的允许范围。** 没有任何驱动接口报告逐点范围。Green Curve 的结论（`gpu-backend.md`“Per-point VF negative offset floor decoupling”一节）：NVML 和 Pstates20 都只给全局（标量）范围；在 Blackwell 上，驱动接受过 −2045 MHz 的点偏移，而全局下限是 −1000 MHz。正向上限没有资料。nvtune 默认把全局 P0 核心偏移范围当作点范围（与 LACT 一致，输出 `source: assumed_equal_to_nvml_core_offset_range_p0`），可以用 `--point-range-khz MIN,MAX` 显式放宽，以便在目标机上探测真实范围。由于全局即逐点（§5 第 4 条），“全局 + 点偏移总和是否截在 +1000”的问题变成“单个点偏移能否超过 +1000”。
+1. **点偏移的负向生效下限。**（正向已确认：驱动存得下超过 +1000 的值，但生效封在 +1000，见 §5a 第 2 条。下面是原文。）点偏移本身的允许范围： 没有任何驱动接口报告逐点范围。Green Curve 的结论（`gpu-backend.md`“Per-point VF negative offset floor decoupling”一节）：NVML 和 Pstates20 都只给全局（标量）范围；在 Blackwell 上，驱动接受过 −2045 MHz 的点偏移，而全局下限是 −1000 MHz。正向上限没有资料。nvtune 默认把全局 P0 核心偏移范围当作点范围（与 LACT 一致，输出 `source: assumed_equal_to_nvml_core_offset_range_p0`），可以用 `--point-range-khz MIN,MAX` 显式放宽，以便在目标机上探测真实范围。由于全局即逐点（§5 第 4 条），“全局 + 点偏移总和是否截在 +1000”的问题变成“单个点偏移能否超过 +1000”。
 2. **点偏移的保存粒度。** 生效频率按 15 MHz 取整已确认（§5 第 3 条）；控制块里写入的任意 kHz 值是否原样读回未知。nvtune 读回后严格比对：驱动若改动了数值，就报 `readback_mismatch` 并撤回。这本身也是一种探测手段。
-3. **NVML 全局偏移与逐点偏移的写入方向。** 设 NVML 全局偏移是否会改写每个点（§5 第 4 条的 a/b 两种可能），以及逐点写入后 NVML 读数是否跟着变。
+3. ~~NVML 全局偏移与逐点偏移的写入方向。~~ 已确认，见 §5a 第 1 条：全局写入会改写每个点，逐点写入不会更新 NVML 读数。
 4. **私有曲线接口是否需要管理员权限才能读。** 目标机反馈是在管理员 SSH 下跑的，非管理员时的行为没测。Green Curve 的 README 要求在管理员权限下运行只读自检，“so the private VF surface is readable”。非管理员时读取若返回 `NVAPI_INVALID_USER_PRIVILEGE`，nvtune 报退出码 3。
 5. **曲线点偏移是否持久化。** 推测只是运行时状态（Green Curve 在每次登录时重新应用；驱动重启应当清除），未验证。
 6. **Afterburner 写的偏移在 NVML 里读成 0 的现象。** 一个可能的解释是 Afterburner 走的是 NVAPI Pstates20 路径（`SetPstates20`，ID `0x0F4DAE6B`，见 [Skyworks-Neo/nvoc 的 oc-surface-audit.md](https://github.com/Skyworks-Neo/nvoc/blob/f1fdd6a292a3f97700125bfcb2cb8428dd1eb433/docs/reverse-engineering/nvapi/oc-surface-audit.md)，Apache-2.0），而 NVML 的 `GetClockOffsets` 读不到它。这只是假设。nvtune 不读也不写 Pstates20，所以 `reset-stock` **清不掉** Afterburner 那条路径写入的偏移；判断是否回到原厂仍要看实测频率，必要时重启驱动。
 7. **曲线写入时机。** Green Curve 记录过 Blackwell 上一次驱动崩溃（`gpu-backend.md`，2026-09-13 条目），当时在 3D 负载下写曲线，曲线读数是 3637 MHz，而 GPU 实际跑在 2925 MHz。之后他们改成先锁上限、再写曲线。nvtune 的执行顺序也是“先设新的锁频上限 → 写曲线 → 写全局偏移 → 最后释放锁”，但仍建议**只在空载时写曲线**。
 8. **原厂基准会漂移。** LACT 的注释说 base 曲线随负载、温度变化，只适合展示和校验。所以单调性检查和区段写入的“抬高”计算用的都是写入当时的快照。目标机上低压段（450 mV 起的约 50 个点）的 base 都是 180 MHz，是被夹在下限的平台。
-9. **显存偏移的 2 倍关系。** 来自 prompt 的观测和 Green Curve 的结论，目标机上要用 mVolt+ 对照确认。
+9. ~~显存偏移的 2 倍关系。~~ 已确认，见 §5a 第 3 条。

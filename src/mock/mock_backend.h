@@ -55,6 +55,10 @@ public:
 
     // ---- failure injection -------------------------------------------------
     std::optional<int32_t> curveClampMaxKhz;   // driver silently clamps point offsets above this
+    // Driver stores the point offset as written, but the effective frequency
+    // only applies offsets up to this value (observed: +1000 MHz on 617.42,
+    // feedback_02).
+    std::optional<int32_t> effectiveOffsetCapKhz;
     std::optional<uint32_t> powerClampMaxMw;   // driver silently clamps power limit above this
     std::optional<int> coreOffsetClampMaxMhz;  // driver silently clamps core offset above this
     std::optional<int> memOffsetClampMaxMhz;   // same for the memory offset (NVML units)

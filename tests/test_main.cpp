@@ -153,7 +153,7 @@ TEST(curve_get_lists_points_and_stacking_analysis) {
 
     m->globalModel = MockBackend::GlobalModel::NotVisible;
     r = run(m, {"curve", "get"});
-    CHECK(r.out.get("analysis").get("stacking").get("interpretation").asString().find("not visible") != std::string::npos);
+    CHECK(r.out.get("analysis").get("stacking").get("interpretation").asString().find("adds nothing") != std::string::npos);
     CHECK_EQ(r.out.get("analysis").get("stacking").get("verdict").asString(), std::string("point_only"));
 }
 
@@ -243,9 +243,14 @@ TEST(curve_point_range_and_selection_checks) {
     CHECK_EQ(run(m, {"curve", "set", "--index", "60=0", "--point", "750000=0"}).code, 4);  // same point twice
     CHECK_EQ(m->writeCount, 0);
     // Explicit override widens the range (used for target-machine range probing).
-    Run r = run(m, {"curve", "set", "--index", "0=-1500000", "--point-range-khz", "-2500000,1000000"});
+    Run r = run(m, {"curve", "set", "--index", "126=1050000", "--point-range-khz", "-1000000,1100000"});
     CHECK_EQ(r.code, 0);
-    CHECK_EQ(pointOffset(*m, 0), -1500000);
+    CHECK_EQ(pointOffset(*m, 126), 1050000);
+    // Point 0 (base 510 MHz) cannot run at -1500 MHz: the stored offset is not
+    // what the point runs at, so the write is rolled back.
+    r = run(m, {"curve", "set", "--index", "0=-1500000", "--point-range-khz", "-2500000,1100000"});
+    CHECK_EQ(r.code, 5);
+    CHECK_EQ(pointOffset(*m, 0), 0);
 }
 
 TEST(curve_set_by_voltage_and_index) {
@@ -698,6 +703,96 @@ TEST(curve_range_write_checks) {
     m->points[81].baseKhz = 1000000;  // artificial dip right above the range
     CHECK_EQ(set({"--from-uv", "800000", "--to-uv", "850000", "--offset-khz", "100000"}), 4);
     CHECK_EQ(m->writeCount, 0);
+}
+
+// Target-like mock: global stored per point, 15 MHz grid, effective offset
+// capped at +1000 MHz while the control block keeps what was written
+// (feedback_02).
+static std::shared_ptr<MockBackend> mock617() {
+    auto m = mock();
+    m->globalModel = MockBackend::GlobalModel::PerPoint;
+    m->quantize15 = true;
+    m->effectiveOffsetCapKhz = 1000000;
+    return m;
+}
+
+TEST(curve_write_stored_but_not_applied_rolls_back) {
+    auto m = mock617();
+    m->points[5].offsetKhz = 20000;  // pre-existing state that must survive
+    const std::vector<std::string> req{"--point-range-khz", "-1000000,3000000", "curve", "set",
+                                       "--index",           "0=1500000",        "--allow-nonmonotonic"};
+    std::vector<std::string> dry{"--dry-run"};
+    dry.insert(dry.end(), req.begin(), req.end());
+    Run d = run(m, dry);
+    CHECK_EQ(d.code, 0);
+    CHECK(hasWarningContaining(d, "NVML core offset range"));
+
+    Run r = run(m, req);
+    CHECK_EQ(r.code, 5);
+    CHECK_EQ(errorKind(r), std::string("readback_mismatch"));
+    CHECK(r.out.get("error").get("message").asString().find("do not run at base + offset") != std::string::npos);
+    const Json& d2 = r.out.get("error").get("detail");
+    CHECK(d2.get("rollback").get("ok").asBool());
+    const Json& cp = d2.get("steps").at(0).get("readback").get("clamped_points");
+    CHECK_EQ(cp.size(), 1u);
+    CHECK_EQ(cp.at(0).get("index").asInt(), 0);
+    CHECK_EQ(cp.at(0).get("offset_khz").asInt(), 1500000);
+    // base 510 MHz + 1000 MHz = 1510 MHz, floored to the grid: 1507 MHz.
+    CHECK_EQ(cp.at(0).get("effective_offset_khz").asInt(), 997000);
+    CHECK_EQ(pointOffset(*m, 0), 0);
+    CHECK_EQ(pointOffset(*m, 5), 20000);
+    CHECK_EQ(m->writeCount, 2);  // the write and its undo
+
+    // Exactly at the cap the point runs at base + offset (within one bin).
+    r = run(m, {"curve", "set", "--index", "0=1000000", "--allow-nonmonotonic"});
+    CHECK_EQ(r.code, 0);
+    CHECK(r.out.get("steps").at(0).get("readback").asString().find("run at base + offset") != std::string::npos);
+    CHECK_EQ(run(m, {"curve", "reset"}).code, 0);
+
+    // A normal range write on the quantized curve passes the effective check.
+    r = run(m, {"curve", "set", "--from-uv", "800000", "--to-uv", "850000", "--offset-khz", "100000"});
+    CHECK_EQ(r.code, 0);
+
+    // Stacking driver: freq = base + point + global is accepted too.
+    auto s = mock();
+    off(*s, 0, 0) = 100;
+    CHECK_EQ(run(s, {"curve", "set", "--index", "80=15000"}).code, 0);
+}
+
+TEST(stacking_reports_clamped_points_and_stale_global) {
+    auto m = mock617();
+    CHECK_EQ(run(m, {"offset", "--core", "100"}).code, 0);
+    CHECK_EQ(pointOffset(*m, 50), 100000);
+    CHECK_EQ(run(m, {"curve", "reset"}).code, 0);
+    CHECK_EQ(off(*m, 0, 0), 100);  // NVML still reads the last global write
+
+    Run r = run(m, {"curve", "get"});
+    const Json* st = &r.out.get("analysis").get("stacking");
+    CHECK_EQ(st->get("verdict").asString(), std::string("point_only"));
+    CHECK(!st->get("global_reading_matches_points").asBool());
+    CHECK(st->get("interpretation").asString().find("last value written") != std::string::npos);
+    CHECK_EQ(st->get("points_clamped").asInt(), 0);
+
+    // Global written while a point holds more than the cap: the verdict is
+    // judged on the unclamped points, the clamped one is listed separately.
+    CHECK_EQ(run(m, {"offset", "--core", "850"}).code, 0);
+    m->points[1].offsetKhz = 1500000;  // one point above the cap
+    r = run(m, {"curve", "get"});
+    st = &r.out.get("analysis").get("stacking");
+    CHECK_EQ(st->get("points_clamped").asInt(), 1);
+    CHECK_EQ(st->get("clamped_points").at(0).get("index").asInt(), 1);
+    CHECK_EQ(st->get("verdict").asString(), std::string("point_only"));
+    CHECK(r.out.get("points").at(1).get("clamped").asBool());
+
+    m->points[1].offsetKhz = 850000;
+    r = run(m, {"curve", "get"});
+    CHECK_EQ(r.out.get("analysis").get("stacking").get("verdict").asString(), std::string("global_is_per_point"));
+
+    m->points[1].offsetKhz = 1500000;
+    Run s = run(m, {"status"});
+    CHECK_EQ(s.out.get("curve").get("points_not_at_base_plus_offset").asInt(), 1);
+    CHECK_EQ(s.out.get("curve").get("offset_khz_max").asInt(), 1500000);
+    CHECK(s.out.get("offsets").has("core_note"));
 }
 
 // ---- command line -----------------------------------------------------------------------------

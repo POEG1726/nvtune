@@ -169,7 +169,7 @@ Json usageJson() {
              "nvtune power --percent P | --mw MW | --default",
              "nvtune reset-stock --power-percent P | --power-mw MW | --power-default",
              "nvtune apply FILE.json",
-             "options: --allow-unsupported-device  --point-range-khz MIN,MAX (override assumed per-point range)",
+             "options: --allow-unsupported-device  --point-range-khz MIN,MAX (override assumed per-point range; offsets beyond +-1000 MHz are stored by the driver but not applied)",
          })
         u.push(line);
     return u;

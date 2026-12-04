@@ -2,8 +2,9 @@
 
 一个小而可审计的 RTX 5090 调参命令行工具，用来替代闭源的 mVolt+ 完成 `gpuctl` 脚本需要的那部分写入：功耗墙、核心/显存全局偏移、核心锁频、**核心逐点 V/F 曲线偏移**。每次写入都会读回校验，不一致就撤回；所有输出都是一行 JSON。
 
-- 版本 0.2.0。0.1.0 的只读命令已在目标机上跑通（feedback_01，结果见 interfaces.md §5）；**写入路径仍只在模拟后端上测试过**。上机步骤见 [docs/target_validation.md](docs/target_validation.md)。
+- 版本 0.2.1。0.1.0 的只读命令（feedback_01）和 0.2.0 的写入命令（feedback_02）都已在目标机上空载跑通，结果见 interfaces.md §5 / §5a。0.2.1 的新改动只在模拟后端上测过。上机步骤见 [docs/target_validation.md](docs/target_validation.md)。
 - 0.2.0 的改动（根据 feedback_01）：叠加分析加 15 MHz 容差和 `global_is_per_point` 判定；新增按电压区段写曲线（自动抬高区段以上的点保持单调）；同一请求里不能既改全局核心偏移又改曲线；多步请求最后统一复查（`final_check`）。
+- 0.2.1 的改动（根据 feedback_02）：曲线写入后还要比较生效频率，驱动存下了但没生效的偏移（实测超过 +1000 MHz 的点）会被撤回，退出码 5；`curve get` 单独列出被截断的点；`status` 和叠加判定说明 NVML 全局读数只是“最近一次全局写入”，不跟随曲线。
 - 用到的每个驱动接口、私有函数 ID、结构体布局和出处，以及尚未确认的事项：[docs/interfaces.md](docs/interfaces.md)。
 - 单元测试输出：[docs/unit_test_output.txt](docs/unit_test_output.txt)。
 
@@ -72,7 +73,7 @@ nvtune apply FILE.json
 | `--dry-run` | 读当前值、做全部校验，输出每一步的 `before` / `target`，**不写**（`writes_performed: 0`）。不需要管理员权限 |
 | `--gpu SEL` | 按 NVML 序号（`0`）或总线号（`01:00.0` 或完整的 `00000000:01:00.0`）选卡。有多张 NVIDIA 卡时**必须**指定 |
 | `--allow-unsupported-device` | 允许操作 `10DE:2B85` 以外的卡（默认拒绝，读写都拒绝） |
-| `--point-range-khz MIN,MAX` | 覆盖默认的点偏移范围（默认取 NVML P0 核心偏移范围，因为驱动不报告逐点范围）。只用于在目标机上探测范围 |
+| `--point-range-khz MIN,MAX` | 覆盖默认的点偏移范围（默认取 NVML P0 核心偏移范围，因为驱动不报告逐点范围）。只用于在目标机上探测范围。注意：超过 ±1000 MHz 的值驱动会存下，但**不会生效**（617.42 实测生效封在 +1000），nvtune 会给出警告，写入后因生效频率不符而撤回（退出码 5） |
 | `--mock` | 使用内存模拟后端（不加载任何驱动库），输出里 `backend` 为 `"mock"` |
 
 单位：
@@ -86,7 +87,7 @@ nvtune apply FILE.json
 
 1. **先校验，再写**：所有值按驱动读到的允许范围校验，超范围直接拒绝，不截断。一个请求里只要有一项不合格，就一项都不写（退出码 4）。
 2. **单调性**：写曲线前，按电压排序检查“写入后的频率不随电压升高而下降”（基准频率 + 新偏移）。涉及本次改动的违例会被拒绝，除非加 `--allow-nonmonotonic`。曲线里原本就有、且与本次改动无关的违例只给警告。注意：单独抬高曲线中间的一个点通常会违反单调性，用区段写入（自动抬高上方的点）或整段平移。
-3. **读回校验**：每一步写完立即读回比对。驱动不支持读回的项目（锁表不可读时的锁频）标为 `verified: false` 并给出警告。
+3. **读回校验**：每一步写完立即读回比对。曲线除了比较控制块里的偏移，还比较这次写过的点的生效频率（`freq − base` 与偏移相差须小于 15 MHz）。驱动存下了但没生效的点列在 `readback.clamped_points`，按读回不一致处理。驱动不支持读回的项目（锁表不可读时的锁频）标为 `verified: false` 并给出警告。
 4. **整体撤回**：某一步写入失败或读回不一致时，把这一步和之前所有步骤按相反顺序恢复到写入前读到的值，并再读回确认。撤回成功时退出码为 5（读回不一致）或 7（驱动调用失败）；撤回本身失败时退出码为 **6**，此时显卡状态**不是**原样。
 5. **写入顺序**：功耗墙 → 设新的锁频 → 曲线 → 全局偏移 → 释放锁频。这样一来，新的频率上限总是在曲线和偏移改变之前就设好，锁频的释放则放在最后。
 6. **全局核心偏移和曲线不同时写**：目标机上两者是同一份数据，后写的会覆盖先写的，所以同一个请求里同时出现核心偏移和曲线改动会被拒绝（退出码 4）。唯一例外是两者都归 0（`reset-stock`）。显存偏移不受影响。
@@ -102,7 +103,7 @@ nvtune apply FILE.json
 成功时：
 
 ```json
-{"ok":true,"tool":"nvtune","version":"0.2.0","command":"curve set","backend":"nvml+nvapi","device":{...},
+{"ok":true,"tool":"nvtune","version":"0.2.1","command":"curve set","backend":"nvml+nvapi","device":{...},
  "dry_run":false,"steps":[{"name":"curve","before":[...],"target":[...],"readback":"...","verified":true,"status":"applied"}],
  "writes_performed":1,"warnings":[]}
 ```
@@ -110,7 +111,7 @@ nvtune apply FILE.json
 失败时（退出码非 0）：
 
 ```json
-{"ok":false,"tool":"nvtune","version":"0.2.0","command":"offset",
+{"ok":false,"tool":"nvtune","version":"0.2.1","command":"offset",
  "error":{"kind":"validation","message":"...","exit_code":4,"detail":{"problems":["..."]}}}
 ```
 
@@ -129,6 +130,8 @@ nvtune apply FILE.json
 | 8 | 选卡问题（没有卡、多卡未指定、不是 5090） |
 
 `curve get` 的每个点：`index`、`voltage_uv`、`base_freq_khz`（原厂频率，需要驱动支持 Status V3）、`offset_khz`（点偏移）、`freq_khz`（生效频率）、`editable`，以及 V3 的原始字段。`analysis.stacking` 用来回答“点偏移和全局偏移是否叠加”：`residual_khz = freq − base − 点偏移`。生效频率在 Blackwell 上按 15 MHz 一档取整，所以比较时容差是严格小于 15 MHz（`residual_tolerance_khz`）。`verdict` 取值：`global_is_per_point`（每个点的偏移都等于 NVML 全局读数，且 freq ≈ base + 点偏移：两者是同一份数据，目标机就是这种情况）、`additive`（residual ≈ 全局偏移：两层叠加）、`point_only`（residual ≈ 0，但点偏移不等于全局读数）、`global_zero`、`global_unknown`、`mixed`。`interpretation` 是对应的文字说明。
+
+生效频率不等于 base + 点偏移（也不等于 base + 点偏移 + 全局偏移）的点会被标为 `clamped: true`，汇总在 `stacking.points_clamped` / `clamped_points`，并给出实际生效的 `effective_offset_khz`。verdict 只用没被截断的点判断。`global_reading_matches_points` 表示 NVML 全局读数是否等于每个点的偏移。在 617.42 上，NVML 读数是“最近一次全局写入的值”，曲线写入不会更新它，所以 `curve reset` 之后它仍可能读 100；这时 verdict 是 `point_only`，不是 `global_is_per_point`。`status` 里的 `offsets.core_note` 也有同样的说明，`curve.offset_khz_min/max` 才是当前曲线的实际偏移。
 
 ### apply 文件格式
 
@@ -182,9 +185,9 @@ src/win/nvml_min.h      用到的 NVML 声明（带出处）
 src/win/nvapi_private.h NVAPI 函数 ID 和私有结构体（每项都注明出处，用 static_assert 校验布局）
 src/win/real_backend.cpp 真实后端
 src/main.cpp            入口：UTF-16 参数转 UTF-8，输出一行 JSON
-tests/test_main.cpp     单元测试（39 项）
+tests/test_main.cpp     单元测试（41 项）
 ```
 
 ## 单元测试覆盖
 
-全部用模拟后端，不碰显卡：范围校验（功耗、全局偏移、显存刻度、锁频、点偏移、点选择）、单调性（拒绝、放行、整体平移）、区段写入（自动抬高、关闭抬高、超范围、无点、重叠、抬高超限）、叠加判定（容差、`global_is_per_point`）、全局核心偏移与曲线同请求被拒、多步请求的最后复查、读回不一致时撤回（曲线、功耗、锁频、多步 apply 按逆序全部恢复、写入失败、撤回本身失败）、dry-run 不写（所有写命令）、无管理员权限时拒绝写、多卡与非 5090 的处理、reset-stock、apply 文件的严格解析、命令行错误。
+全部用模拟后端，不碰显卡：范围校验（功耗、全局偏移、显存刻度、锁频、点偏移、点选择）、单调性（拒绝、放行、整体平移）、区段写入（自动抬高、关闭抬高、超范围、无点、重叠、抬高超限）、叠加判定（容差、`global_is_per_point`、截断点单独列出、NVML 读数过时）、曲线写入后的生效频率校验（存下但不生效时撤回）、全局核心偏移与曲线同请求被拒、多步请求的最后复查、读回不一致时撤回（曲线、功耗、锁频、多步 apply 按逆序全部恢复、写入失败、撤回本身失败）、dry-run 不写（所有写命令）、无管理员权限时拒绝写、多卡与非 5090 的处理、reset-stock、apply 文件的严格解析、命令行错误。
