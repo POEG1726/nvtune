@@ -318,7 +318,9 @@ mVolt+ --status
 
 程序文件名是 `nvtune-0.3.1.exe`（0.3.0 的 9.1 已跑过，见下），和扫描用的 `nvtune.exe`（0.2.1）分开放。下文用 `$nv3 = "C:\path\to\nvtune-0.3.1.exe"`。
 
-**0.3.0 的 9.1 结果（2026-12-04）**：读出 458,240 字节，`parsed=false`（“the image at 0x37400 has an invalid length”）。原因是 NvAPI 返回的是驱动保留的那部分镜像，只到最后一个镜像（NPDS）的中间。0.3.1 能解析这种读出；但 override 必须是完整的镜像链，所以 `set` 需要 `--rom` 提供完整 ROM。详见 override_mechanism.md §4a。机制和设计见 [override_mechanism.md](override_mechanism.md)。
+**结果（2026-12-04）：override 已在目标机上生效**，核心偏移范围 −1000..2000，+1000 以上的点偏移实际生效，见 9.7。
+
+**0.3.0 的 9.1 结果**：读出 458,240 字节，`parsed=false`（“the image at 0x37400 has an invalid length”）。原因是 NvAPI 返回的是驱动保留的那部分镜像，只到最后一个镜像（NPDS）的中间。0.3.1 能解析这种读出；但 override 必须是完整的镜像链，所以 `set` 需要 `--rom` 提供完整 ROM。详见 override_mechanism.md §4a。机制和设计见 [override_mechanism.md](override_mechanism.md)。
 
 对扫描的影响：9.1、9.2 是只读的，随时可以跑（`dump` 只调用一次 NvAPI 读镜像，不写显卡）。9.3 只写注册表，**重启前对显卡没有任何影响**。9.4 需要重启 Windows，会打断扫描，重启前请先和用户确认。
 
@@ -448,10 +450,10 @@ Get-ChildItem "$env:ProgramData\nvtune\override" -Recurse | Select-Object FullNa
 | # | 项目 | 结果 | 备注 |
 |---|---|---|---|
 | 1 | `dump`：size / chain.complete / parsed / GPC 范围 / integrity | 0.3.0：458240，parsed=false（读出不完整） | 0.3.1 复查 |
-| 1b | ROM 来源和 `inspect` 结果 | | |
+| 1b | ROM 来源和 `inspect` 结果 | TechPowerUp 273696（整片 Flash，链从 0x38000 开始，前 458240 字节与读出相同）；inspect valid，预览改 100 字节 | |
 | 2 | `status`：state / driver_key / boot_id | | |
-| 3 | `set --dry-run`：changed_bytes / repairs / integrity | | |
-| 4 | `set`：退出码 / backup_dir | | |
-| 5 | 重启后 `verify`：退出码 / state / NVML 范围 | | |
-| 6 | +1100 区段写入：退出码 / effective_offset_khz | | |
+| 3 | `set --dry-run`：changed_bytes / repairs / integrity | 100 / 4 处 / valid；rom_check 458240 + 5 个对象 + 439 字节 | |
+| 4 | `set`：退出码 / backup_dir | 0 / 20261204-173957 | 12:39:57 |
+| 5 | 重启后 `verify`：退出码 / state / NVML 范围 | 0 / active / 所有 P 状态核心 −1000..2000，显存不变 | boot_id 580→581；重启后读出是完整的 875520 字节（sha 5790263b…），与写入的一致 |
+| 6 | +1000 以上的点偏移是否生效 | 生效：点 0 / 点 70 +1200、点 70 +1500 都 “run at base + offset”；全局 +1200 时 1 GHz 以上各点生效偏移 1200 | 用 0.2.1 测 |
 | 7 | `remove` + 重启后 NVML 范围 | | |
