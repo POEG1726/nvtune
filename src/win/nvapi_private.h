@@ -69,6 +69,9 @@ constexpr uint32_t ID_ClientVoltRailsGetStatus = 0x465F9BCF;
 //   Client clock/voltage lock table [GC] / GetClockBoostLock [NAW]. Read only;
 //   the matching setter (0x39442CFB in [NAW]) is deliberately NOT used.
 constexpr uint32_t ID_ClientLockTableGet = 0xE440B867;
+// [VIX] Panchovix/nvidia-windows-vbios-vix-loader (GPL-3.0), src/nvapi.rs:
+//   NvAPI_GPU_GetVbiosImage, read only; present in 617.42 and 621.01.
+constexpr uint32_t ID_GPU_GetVbiosImage = 0xFC13EE11;
 
 // ---- VF points: info (V1, 0x182C bytes) ----------------------------------
 // [LACT] ClockClientClkVfPointsInfoV1; [GC] infoBufferSize 0x182C, version 1,
@@ -171,6 +174,16 @@ struct VoltRailsStatusV1 {
     VoltRailStatusV1 rails[1];
 };
 static_assert(sizeof(VoltRailsStatusV1) == 76, "VoltRailsStatusV1 layout");
+
+// ---- VBIOS image (read only) ----------------------------------------------
+// [VIX] NV_GPU_VBIOS_IMAGE version 2 = 0x00020010 (16 bytes on x64). size is
+// in: the buffer size (the driver accepts only 0xFA000), out: bytes written.
+struct VbiosImageV2 {
+    uint32_t version;
+    uint32_t size;
+    void* buffer;
+};
+static_assert(sizeof(VbiosImageV2) == 0x10, "VbiosImageV2 layout");
 
 // ---- client lock table (V1, 0x30C bytes) - read only ----------------------
 // [GC] source/nvapi_client_lock_table.h, validated on RTX 5070 / driver 621.24:

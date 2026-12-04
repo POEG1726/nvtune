@@ -182,6 +182,23 @@ public:
         return r;
     }
 
+    std::vector<uint8_t> readVbiosImage() override {
+        requireNvapiGpu();
+        auto f = reinterpret_cast<nvapi::NvStatus (*)(nvapi::NvPhysicalGpuHandle, nvapi::VbiosImageV2*)>(
+            query(nvapi::ID_GPU_GetVbiosImage));
+        if (!f) throw driverError("this driver has no NvAPI_GPU_GetVbiosImage (0xFC13EE11)");
+        std::vector<uint8_t> buf(kVbiosReadBufferSize, 0);
+        nvapi::VbiosImageV2 req{};
+        req.version = nvapi::makeVersion<nvapi::VbiosImageV2>(2);
+        req.size = static_cast<uint32_t>(buf.size());
+        req.buffer = buf.data();
+        nvapiCheck(f(gpu_, &req), "NvAPI_GPU_GetVbiosImage");
+        if (req.size == 0 || req.size > buf.size())
+            throw driverError("NvAPI_GPU_GetVbiosImage returned an invalid size (" + std::to_string(req.size) + ")");
+        buf.resize(req.size);
+        return buf;
+    }
+
     // NVML has no getter for locked clocks; decode the NVAPI client lock
     // table instead (read-only). Anything unexpected -> known = false.
     LockState getLockState() override {

@@ -11,6 +11,7 @@
 #include "core.h"
 #include "errors.h"
 #include "json.h"
+#include "override.h"
 
 namespace nvtune {
 
@@ -20,10 +21,12 @@ const std::set<std::string> kValueOptions = {
     "--gpu", "--point-range-khz", "--point", "--index", "--core", "--mem", "--mem-nvml",
     "--pstate", "--percent", "--mw", "--power-percent", "--power-mw",
     "--from-uv", "--to-uv", "--offset-khz",
+    "--core-max-mhz", "--core-min-mhz", "--rom", "--out", "--instance",
 };
 const std::set<std::string> kFlagOptions = {
     "--dry-run", "--mock", "--allow-unsupported-device", "--allow-nonmonotonic",
     "--release", "--default", "--power-default", "--help", "--no-raise-above",
+    "--offline",
 };
 const std::set<std::string> kGlobalOptions = {
     "--dry-run", "--mock", "--gpu", "--allow-unsupported-device", "--point-range-khz",
@@ -169,6 +172,11 @@ Json usageJson() {
              "nvtune power --percent P | --mw MW | --default",
              "nvtune reset-stock --power-percent P | --power-mw MW | --power-default",
              "nvtune apply FILE.json",
+             "nvtune override dump [--out FILE]            # save the running VBIOS (NvAPI, read-only; default under %ProgramData%/nvtune/override/dumps) and report its GPC range",
+             "nvtune override status [--offline]           # registry values, running image, NVML range (read-only)",
+             "nvtune override set --core-max-mhz N [--core-min-mhz M] [--rom FILE] [--dry-run]   # N <= 2000; applies after a Windows restart",
+             "nvtune override verify                       # after the restart: checks NVML and the running image, removes the override on mismatch",
+             "nvtune override remove [--offline] [--instance ID] [--dry-run]   # --offline: registry only, no NVIDIA driver needed",
              "options: --allow-unsupported-device  --point-range-khz MIN,MAX (override assumed per-point range; offsets beyond +-1000 MHz are stored by the driver but not applied)",
          })
         u.push(line);
@@ -197,6 +205,13 @@ Json briefDevice(const DeviceInfo& d) {
 }  // namespace
 
 AppResult runApp(const std::vector<std::string>& argv, const BackendFactory& factory) {
+    return runApp(argv, factory, [](bool) -> std::shared_ptr<IOverrideHost> {
+        throw driverError("override commands are not available in this build");
+    });
+}
+
+AppResult runApp(const std::vector<std::string>& argv, const BackendFactory& factory,
+                 const OverrideHostFactory& hostFactory) {
     Json out = Json::object();
     out.set("ok", true);
     out.set("tool", "nvtune");
@@ -217,6 +232,10 @@ AppResult runApp(const std::vector<std::string>& argv, const BackendFactory& fac
         if (command == "curve") {
             if (a.positional.size() < 2) throw usageError("curve needs a subcommand: get | set | reset");
             command += " " + a.positional[1];
+        } else if (command == "override") {
+            if (a.positional.size() < 2)
+                throw usageError("override needs a subcommand: dump | status | set | verify | remove");
+            command += " " + a.positional[1];
         }
         out.set("command", command);
 
@@ -225,7 +244,9 @@ AppResult runApp(const std::vector<std::string>& argv, const BackendFactory& fac
             return {0, out.dump()};
         }
 
-        size_t expectedPositional = (command.rfind("curve ", 0) == 0) ? 2 : (command == "apply" ? 2 : 1);
+        const bool isOverride = command.rfind("override ", 0) == 0;
+        size_t expectedPositional =
+            (command.rfind("curve ", 0) == 0 || isOverride) ? 2 : (command == "apply" ? 2 : 1);
         if (a.positional.size() != expectedPositional)
             throw usageError(command == "apply" ? "apply needs exactly one FILE.json argument"
                                                 : "unexpected arguments for '" + command + "'");
@@ -238,6 +259,62 @@ AppResult runApp(const std::vector<std::string>& argv, const BackendFactory& fac
             auto r = parsePair(a.one("--point-range-khz"), "--point-range-khz");
             if (r.first > r.second) throw usageError("--point-range-khz: MIN is above MAX");
             opt.pointRangeKhz = {toI32(r.first, "--point-range-khz"), toI32(r.second, "--point-range-khz")};
+        }
+
+        if (isOverride) {
+            OverrideRequest req;
+            req.action = a.positional[1];
+            req.dryRun = opt.dryRun;
+            if (a.has("--point-range-khz")) throw usageError("--point-range-khz is not valid for '" + command + "'");
+            if (req.action == "dump") {
+                allowOnly(a, command, {"--out"});
+                if (req.dryRun) throw usageError("override dump is read-only; --dry-run does not apply");
+                if (a.has("--out")) req.outPath = a.one("--out");
+            } else if (req.action == "status") {
+                allowOnly(a, command, {"--offline", "--instance"});
+                if (req.dryRun) throw usageError("override status is read-only; --dry-run does not apply");
+                req.offline = a.flag("--offline");
+            } else if (req.action == "set") {
+                allowOnly(a, command, {"--core-max-mhz", "--core-min-mhz", "--rom"});
+                if (!a.has("--core-max-mhz")) throw usageError("override set needs --core-max-mhz N");
+                const int64_t mx = parseInt(a.one("--core-max-mhz"), "--core-max-mhz");
+                if (mx < 0 || mx > kOverrideMaxCoreMhz)
+                    throw validationError("--core-max-mhz must be 0.." + std::to_string(kOverrideMaxCoreMhz));
+                req.coreMaxMhz = static_cast<int>(mx);
+                if (a.has("--core-min-mhz")) {
+                    const int64_t mn = parseInt(a.one("--core-min-mhz"), "--core-min-mhz");
+                    if (mn < kOverrideMinCoreMhz || mn > 0)
+                        throw validationError("--core-min-mhz must be " + std::to_string(kOverrideMinCoreMhz) + "..0");
+                    req.coreMinMhz = static_cast<int>(mn);
+                }
+                if (a.has("--rom")) req.romPath = a.one("--rom");
+            } else if (req.action == "verify") {
+                allowOnly(a, command, {});
+                if (req.dryRun) throw usageError("override verify has no --dry-run (it only writes to roll back)");
+            } else if (req.action == "remove") {
+                allowOnly(a, command, {"--offline", "--instance"});
+                req.offline = a.flag("--offline");
+            } else {
+                throw usageError("unknown override subcommand '" + req.action + "'");
+            }
+            if (a.has("--instance")) req.instanceId = a.one("--instance");
+            if (req.offline && (a.has("--gpu") || a.flag("--allow-unsupported-device")))
+                throw usageError("--offline does not use the NVIDIA driver; --gpu does not apply (use --instance ID)");
+
+            std::shared_ptr<IOverrideHost> host = hostFactory(a.flag("--mock"));
+            if (req.offline) {
+                out.set("backend", "none");
+                Json body = runOverride(req, nullptr, nullptr, *host);
+                for (const auto& kv : body.members()) out.set(kv.first, kv.second);
+                return {0, out.dump()};
+            }
+            std::shared_ptr<IGpuBackend> backend = factory(a.flag("--mock"));
+            out.set("backend", backend->name());
+            DeviceInfo dev = selectGpu(*backend, opt);
+            out.set("device", briefDevice(dev));
+            Json body = runOverride(req, backend.get(), &dev, *host);
+            for (const auto& kv : body.members()) out.set(kv.first, kv.second);
+            return {0, out.dump()};
         }
 
         // Validate the command line fully before loading any driver library.

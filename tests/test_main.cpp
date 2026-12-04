@@ -11,7 +11,12 @@
 #include "../src/core/app.h"
 #include "../src/core/core.h"
 #include "../src/core/json.h"
+#include "../src/core/hash.h"
+#include "../src/core/vbios.h"
+#include "../src/core/override.h"
 #include "../src/mock/mock_backend.h"
+#include "../src/mock/mock_override_host.h"
+#include "../src/mock/synthetic_vbios.h"
 
 using namespace nvtune;
 
@@ -793,6 +798,577 @@ TEST(stacking_reports_clamped_points_and_stale_global) {
     CHECK_EQ(s.out.get("curve").get("points_not_at_base_plus_offset").asInt(), 1);
     CHECK_EQ(s.out.get("curve").get("offset_khz_max").asInt(), 1500000);
     CHECK(s.out.get("offsets").has("core_note"));
+}
+
+// ---- hashes and VBIOS -------------------------------------------------------------------------
+
+TEST(sha_known_vectors) {
+    const uint8_t abc[] = {'a', 'b', 'c'};
+    CHECK_EQ(toHex(sha256(abc, 3)), std::string("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+    CHECK_EQ(toHex(sha384(abc, 3)),
+             std::string("cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed"
+                         "8086072ba1e7cc2358baeca134c825a7"));
+    CHECK_EQ(toHex(sha256(nullptr, 0)),
+             std::string("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+    // Two-block padding paths.
+    std::string m448 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    CHECK_EQ(toHex(sha256(reinterpret_cast<const uint8_t*>(m448.data()), m448.size())),
+             std::string("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"));
+    std::string m896 =
+        "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrst"
+        "nopqrstu";
+    CHECK_EQ(toHex(sha384(reinterpret_cast<const uint8_t*>(m896.data()), m896.size())),
+             std::string("09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712"
+                         "fcc7c71a557e2db966c3e9fa91746039"));
+}
+
+template <typename F>
+static bool throwsFormat(F f) {
+    try {
+        f();
+    } catch (const VbiosFormatError&) {
+        return true;
+    }
+    return false;
+}
+
+TEST(vbios_synthetic_parses_and_is_valid) {
+    using O = SyntheticVbiosOffsets;
+    for (int layout = 0; layout < 2; ++layout) {
+        SyntheticVbiosOptions o;
+        o.layout = layout;
+        o.dramDescriptorNotebook = layout == 1;
+        Bytes b = buildSyntheticVbios(o);
+        VbiosLayout l = parseGb20x(b);
+        CHECK_EQ(l.legacy.end, O::kLegacyEnd);
+        CHECK_EQ(l.efi.end, O::kEfiEnd);
+        CHECK_EQ(l.meta.header, O::kMetaPcir);
+        CHECK_EQ(l.ext.end, O::kExtEnd);
+        CHECK_EQ(l.objects.size(), size_t(3));
+        CHECK_EQ(l.clockTable, O::kClockTable);
+        CHECK_EQ(l.gpc().minMhz, -1000);
+        CHECK_EQ(l.gpc().maxMhz, 1000);
+        CHECK_EQ(l.clockRanges[2].domain, std::string("DRAM"));
+        CHECK_EQ(l.clockRanges[2].maxMhz, 3000);
+        CHECK(checkIntegrity(b, l).valid());
+    }
+}
+
+TEST(vbios_chain_found_inside_larger_blob) {
+    Bytes chain = buildSyntheticVbios();
+    Bytes blob(0x800, 0xFF);
+    blob.insert(blob.end(), chain.begin(), chain.end());
+    blob.resize(blob.size() + 0x3000, 0xFF);
+    auto r = findImageChain(blob, 0x2B85);
+    CHECK_EQ(r.first, size_t(0x800));
+    CHECK_EQ(r.second, size_t(0x800) + chain.size());
+    CHECK(throwsFormat([&] { findImageChain(blob, 0x2B84); }));
+    Json j = analyzeVbios(blob, 0x2B85);
+    CHECK(j.get("parsed").asBool());
+    CHECK_EQ(j.get("gpc_offset_range").get("max_mhz").asInt(), 1000);
+    CHECK(j.get("integrity").get("valid").asBool());
+    CHECK_EQ(j.get("chain").get("trailing_bytes").asInt(), 0x3000);
+    // Two legacy images (a two-bank dump) are refused.
+    Bytes two = chain;
+    two.insert(two.end(), chain.begin(), chain.end());
+    CHECK(throwsFormat([&] { findImageChain(two, 0); }));
+}
+
+TEST(vbios_integrity_detects_corruption) {
+    using O = SyntheticVbiosOffsets;
+    Bytes b = buildSyntheticVbios();
+    VbiosLayout l = parseGb20x(b);
+    Bytes c = b;
+    c[O::kClockTable + 13 + 5] ^= 1;  // GPC max without rehash
+    IntegrityReport r = checkIntegrity(c, l);
+    CHECK(!r.valid());
+    CHECK_EQ(r.badObjectIds.size(), size_t(1));
+    CHECK_EQ(r.badObjectIds[0], 3u);
+    CHECK(!r.imageChecksumsOk);
+    Bytes d = b;
+    d[O::kDirectory + 16 + 12] ^= 1;  // stored hash of object 0xFB
+    r = checkIntegrity(d, l);
+    CHECK(!r.directoryDigestOk);
+    // The patcher refuses a source that fails integrity.
+    CHECK(throwsFormat([&] { patchGpcRange(c, -1000, 2000); }));
+}
+
+TEST(vbios_patch_gpc_range_repairs_and_verifies) {
+    using O = SyntheticVbiosOffsets;
+    Bytes b = buildSyntheticVbios();
+    GpcPatchResult p = patchGpcRange(b, -1000, 2000);
+    CHECK_EQ(p.oldMaxMhz, 1000);
+    CHECK_EQ(p.newMaxMhz, 2000);
+    VbiosLayout l = parseGb20x(p.image);
+    CHECK(checkIntegrity(p.image, l).valid());
+    CHECK_EQ(l.gpc().maxMhz, 2000);
+    CHECK_EQ(l.gpc().minMhz, -1000);
+    CHECK_EQ(l.clockRanges[2].maxMhz, 3000);
+    CHECK_EQ(p.image.size(), b.size());
+    // Changed bytes: the s16 max (min unchanged), the object 3 hash, the
+    // directory digest and the extended-data checksum byte - nothing else.
+    for (size_t at : p.changedOffsets) {
+        const bool ok = (at >= O::kClockTable + 13 + 3 && at < O::kClockTable + 13 + 7) ||
+                        (at >= O::kDirectory + 16 + 2 * 60 + 12 && at < O::kDirectory + 16 + 2 * 60 + 60) ||
+                        (at >= O::kEfiEnd + 0x209 && at < O::kEfiEnd + 0x209 + 48) || at == O::kExtEnd - 1 ||
+                        at == O::kMetaEnd - 1;
+        CHECK(ok);
+    }
+    CHECK(p.repairs.items().size() >= 3);
+    // Range rules.
+    CHECK(throwsFormat([&] { patchGpcRange(b, 100, 2000); }));
+    CHECK(throwsFormat([&] { patchGpcRange(b, -1000, 40000); }));
+    // Re-patching the patched image back gives the original bytes.
+    GpcPatchResult back = patchGpcRange(p.image, -1000, 1000);
+    CHECK(back.image == b);
+}
+
+TEST(vbios_unknown_layouts_refused) {
+    using O = SyntheticVbiosOffsets;
+    Bytes b = buildSyntheticVbios();
+    Bytes c = b;
+    c[O::kClockTable] = 0x40;  // table version
+    CHECK(throwsFormat([&] { parseGb20x(c); }));
+    c = b;
+    c[O::kClockTable + 13 + 1] = 9;  // domain index pair
+    CHECK(throwsFormat([&] { parseGb20x(c); }));
+    c = b;
+    c.push_back(0);  // bytes after the chain
+    CHECK(throwsFormat([&] { parseGb20x(c); }));
+    c = b;
+    c[0x200 + 12 + 6 + 1] = 1;  // token 'C' version
+    CHECK(throwsFormat([&] { parseGb20x(c); }));
+    Json j = analyzeVbios(Bytes(4096, 0), 0x2B85);
+    CHECK(!j.get("parsed").asBool());
+    CHECK(j.has("parse_error"));
+}
+
+// ---- VBIOS override (mock backend + in-memory registry host) ----------------------------------
+
+static Run runO(const std::shared_ptr<MockBackend>& m, const std::shared_ptr<MockOverrideHost>& h,
+                std::vector<std::string> args, int* backendCalls = nullptr) {
+    AppResult r = runApp(
+        args,
+        [m, backendCalls](bool) -> std::shared_ptr<IGpuBackend> {
+            if (backendCalls) ++*backendCalls;
+            return m;
+        },
+        [h](bool) -> std::shared_ptr<IOverrideHost> { return h; });
+    CHECK(r.output.find('\n') == std::string::npos);
+    Run x{r.exitCode, Json::parse(r.output), r.output};
+    CHECK_EQ(x.out.get("ok").asBool(), r.exitCode == 0);
+    return x;
+}
+
+static std::shared_ptr<MockOverrideHost> host() { return std::make_shared<MockOverrideHost>(); }
+
+static bool hostWrote(const MockOverrideHost& h) {
+    for (const auto& l : h.log)
+        if (l.rfind("set ", 0) == 0 || l.rfind("delete ", 0) == 0) return true;
+    return false;
+}
+
+static bool hasValue(MockOverrideHost& h, const std::string& name) { return h.key(0).count(name) > 0; }
+
+// Windows restarts: the driver runs the stored "vbios" value when it accepts
+// it (else the card's own image) and NVML reports that image's GPC range.
+static void restartWindows(MockBackend& m, MockOverrideHost& h, bool driverAccepts = true) {
+    h.restart();
+    Bytes img = buildSyntheticVbios();
+    auto it = h.key(0).find("vbios");
+    if (it != h.key(0).end() && driverAccepts) img = it->second.data;
+    m.vbiosImage = img;
+    VbiosLayout l = parseGb20x(img);
+    for (auto& kv : m.offsets)
+        if (kv.first.first == static_cast<int>(ClockDomain::Core)) {
+            kv.second.minMhz = l.gpc().minMhz;
+            kv.second.maxMhz = l.gpc().maxMhz;
+        }
+}
+
+TEST(iso_time_formatting) {
+    CHECK_EQ(isoTimeUtc(0), std::string("1970-01-01T00:00:00Z"));
+    CHECK_EQ(isoTimeUtc(1700000000), std::string("2023-11-14T22:13:20Z"));
+    CHECK_EQ(isoTimeUtc(951782400), std::string("2000-02-29T00:00:00Z"));
+}
+
+TEST(override_dump_saves_image_and_reports_range) {
+    auto m = mock();
+    auto h = host();
+    Run r = runO(m, h, {"override", "dump", "--out", "card.rom"});
+    CHECK_EQ(r.code, 0);
+    CHECK_EQ(r.out.get("saved_to").asString(), std::string("card.rom"));
+    CHECK(h->files.count("card.rom") == 1);
+    CHECK(h->files["card.rom"] == m->vbiosImage);
+    const Json& img = r.out.get("image");
+    CHECK(img.get("parsed").asBool());
+    CHECK_EQ(img.get("gpc_offset_range").get("min_mhz").asInt(), -1000);
+    CHECK_EQ(img.get("gpc_offset_range").get("max_mhz").asInt(), 1000);
+    CHECK(img.get("integrity").get("valid").asBool());
+    CHECK(!img.get("possibly_cut_short").asBool());
+    CHECK(!hostWrote(*h));
+    CHECK_EQ(m->writeCount, 0);
+    // Default file name; never overwrites.
+    Run d = runO(m, h, {"override", "dump"});
+    CHECK_EQ(d.code, 0);
+    CHECK(d.out.get("saved_to").asString().rfind("C:\\ProgramData\\nvtune\\override\\dumps\\nvtune-vbios-", 0) == 0);
+    CHECK_EQ(runO(m, h, {"override", "dump", "--out", "card.rom"}).code, 1);
+    m->failReadVbios = true;
+    CHECK_EQ(runO(m, h, {"override", "dump", "--out", "x.rom"}).code, 7);
+}
+
+TEST(override_status_reports_none) {
+    auto m = mock();
+    auto h = host();
+    Run r = runO(m, h, {"override", "status"});
+    CHECK_EQ(r.code, 0);
+    CHECK_EQ(r.out.get("state").asString(), std::string("none"));
+    CHECK_EQ(r.out.get("registry").get("override_owner").asString(), std::string("none"));
+    CHECK_EQ(r.out.get("nvml_core_offset_range_p0").get("max_mhz").asInt(), 1000);
+    CHECK_EQ(r.out.get("running_image").get("gpc_offset_range").get("max_mhz").asInt(), 1000);
+    CHECK(r.out.get("adapter").get("driver_key").asString().find("\\0000") != std::string::npos);
+    CHECK(!hostWrote(*h));
+}
+
+TEST(override_set_dry_run_writes_nothing) {
+    auto m = mock();
+    auto h = host();
+    h->elevated = false;  // a dry run needs no elevation
+    Run r = runO(m, h, {"override", "set", "--core-max-mhz", "2000", "--dry-run"});
+    CHECK_EQ(r.code, 0);
+    CHECK(r.out.get("dry_run").asBool());
+    CHECK_EQ(r.out.get("override_image").get("gpc_offset_range").get("max_mhz").asInt(), 2000);
+    CHECK_EQ(r.out.get("override_image").get("gpc_offset_range").get("min_mhz").asInt(), -1000);
+    CHECK(r.out.get("override_image").get("integrity").get("valid").asBool());
+    CHECK_EQ(r.out.get("base_image").get("source").asString(), std::string("nvapi"));
+    CHECK(!hostWrote(*h));
+    CHECK(h->files.empty());
+}
+
+TEST(override_full_cycle_set_restart_verify_remove) {
+    auto m = mock();
+    auto h = host();
+    Run s = runO(m, h, {"override", "set", "--core-max-mhz", "2000"});
+    CHECK_EQ(s.code, 0);
+    CHECK(s.out.get("restart_required").asBool());
+    CHECK(hasValue(*h, "vbios"));
+    CHECK(hasValue(*h, kMarkerValueName));
+    CHECK_EQ(h->key(0)["vbios"].type, kRegBinary);
+    CHECK_EQ(h->key(0)[kMarkerValueName].type, kRegSz);
+    // Marker before vbios, nothing else written.
+    std::vector<std::string> sets;
+    for (const auto& l : h->log)
+        if (l.rfind("set ", 0) == 0) sets.push_back(l);
+    CHECK_EQ(sets.size(), size_t(2));
+    CHECK_EQ(sets[0], std::string("set NvtuneVbiosOverride"));
+    CHECK_EQ(sets[1], std::string("set vbios"));
+    VbiosLayout l = parseGb20x(h->key(0)["vbios"].data);
+    CHECK_EQ(l.gpc().maxMhz, 2000);
+    CHECK(checkIntegrity(h->key(0)["vbios"].data, l).valid());
+    // Backup files.
+    const std::string dir = s.out.get("backup_dir").asString();
+    for (const char* f : {"original.rom", "override.rom", "nvapi-image.bin", "restore.reg", "manifest.json"})
+        CHECK(h->files.count(dir + "\\" + f) == 1);
+    CHECK(h->files[dir + "\\original.rom"] == buildSyntheticVbios());
+    CHECK_EQ(m->writeCount, 0);  // no GPU writes at all
+
+    // Before the restart.
+    CHECK_EQ(runO(m, h, {"override", "status"}).out.get("state").asString(), std::string("pending_restart"));
+    Run v0 = runO(m, h, {"override", "verify"});
+    CHECK_EQ(v0.code, 0);
+    CHECK_EQ(v0.out.get("state").asString(), std::string("pending_restart"));
+    CHECK(hasValue(*h, "vbios"));
+    // A second set is refused while one is stored.
+    CHECK_EQ(runO(m, h, {"override", "set", "--core-max-mhz", "1500"}).code, 4);
+
+    restartWindows(*m, *h);
+    Run st = runO(m, h, {"override", "status"});
+    CHECK_EQ(st.out.get("state").asString(), std::string("active"));
+    CHECK_EQ(st.out.get("registry").get("override_owner").asString(), std::string("nvtune"));
+    Run v = runO(m, h, {"override", "verify"});
+    CHECK_EQ(v.code, 0);
+    CHECK_EQ(v.out.get("state").asString(), std::string("active"));
+    CHECK(v.out.get("checks").get("nvml_range_matches").asBool());
+    CHECK(v.out.get("checks").get("running_image_matches_stored").asBool());
+    CHECK(hasValue(*h, "vbios"));
+
+    Run rm = runO(m, h, {"override", "remove", "--dry-run"});
+    CHECK_EQ(rm.code, 0);
+    CHECK(hasValue(*h, "vbios"));
+    rm = runO(m, h, {"override", "remove"});
+    CHECK_EQ(rm.code, 0);
+    CHECK_EQ(rm.out.get("removed").items().size(), size_t(2));
+    CHECK(rm.out.get("restart_required").asBool());
+    CHECK(!hasValue(*h, "vbios"));
+    CHECK(!hasValue(*h, kMarkerValueName));
+    CHECK(hasValue(*h, "DriverVersion"));  // untouched
+    restartWindows(*m, *h);
+    CHECK_EQ(runO(m, h, {"override", "status"}).out.get("state").asString(), std::string("none"));
+    CHECK_EQ(m->getClockOffset(ClockDomain::Core, 0).maxMhz, 1000);
+}
+
+TEST(override_set_with_min_range) {
+    auto m = mock();
+    auto h = host();
+    Run s = runO(m, h, {"override", "set", "--core-max-mhz", "1500", "--core-min-mhz", "-1200"});
+    CHECK_EQ(s.code, 0);
+    VbiosLayout l = parseGb20x(h->key(0)["vbios"].data);
+    CHECK_EQ(l.gpc().minMhz, -1200);
+    CHECK_EQ(l.gpc().maxMhz, 1500);
+    restartWindows(*m, *h);
+    CHECK_EQ(runO(m, h, {"override", "verify"}).code, 0);
+}
+
+TEST(override_verify_rolls_back_when_driver_ignores_it) {
+    auto m = mock();
+    auto h = host();
+    CHECK_EQ(runO(m, h, {"override", "set", "--core-max-mhz", "2000"}).code, 0);
+    restartWindows(*m, *h, false);
+    CHECK_EQ(runO(m, h, {"override", "status"}).out.get("state").asString(), std::string("not_applied"));
+    h->elevated = false;
+    CHECK_EQ(runO(m, h, {"override", "verify"}).code, 3);
+    CHECK(hasValue(*h, "vbios"));
+    h->elevated = true;
+    Run v = runO(m, h, {"override", "verify"});
+    CHECK_EQ(v.code, 5);
+    CHECK_EQ(errorKind(v), std::string("override_not_applied"));
+    CHECK(!v.out.get("error").get("detail").get("checks").get("nvml_range_matches").asBool());
+    CHECK(!hasValue(*h, "vbios"));
+    CHECK(!hasValue(*h, kMarkerValueName));
+}
+
+TEST(override_verify_rolls_back_when_only_image_differs) {
+    auto m = mock();
+    auto h = host();
+    CHECK_EQ(runO(m, h, {"override", "set", "--core-max-mhz", "2000"}).code, 0);
+    restartWindows(*m, *h);
+    // Driver runs some other image with the same GPC range.
+    SyntheticVbiosOptions o;
+    o.gpcMaxMhz = 2000;
+    o.dramMaxMhz = 2500;
+    m->vbiosImage = buildSyntheticVbios(o);
+    Run v = runO(m, h, {"override", "verify"});
+    CHECK_EQ(v.code, 5);
+    CHECK(v.out.get("error").get("detail").get("checks").get("nvml_range_matches").asBool());
+    CHECK(!v.out.get("error").get("detail").get("checks").get("running_image_matches_stored").asBool());
+    CHECK(!hasValue(*h, "vbios"));
+}
+
+TEST(override_verify_rollback_failure_is_exit_6) {
+    auto m = mock();
+    auto h = host();
+    CHECK_EQ(runO(m, h, {"override", "set", "--core-max-mhz", "2000"}).code, 0);
+    restartWindows(*m, *h, false);
+    h->failDeleteValue = true;
+    Run v = runO(m, h, {"override", "verify"});
+    CHECK_EQ(v.code, 6);
+    CHECK_EQ(errorKind(v), std::string("rollback_failed"));
+    CHECK(v.out.get("error").get("detail").has("restore"));
+}
+
+TEST(override_set_refusals_write_nothing) {
+    auto expectRefused = [](std::function<void(MockBackend&, MockOverrideHost&)> setup,
+                            std::vector<std::string> args, int code) {
+        auto m = mock();
+        auto h = host();
+        setup(*m, *h);
+        const auto before = h->key(0);
+        Run r = runO(m, h, args);
+        CHECK_EQ(r.code, code);
+        CHECK(!hostWrote(*h));
+        CHECK(h->files.empty());
+        CHECK(h->key(0) == before);
+    };
+    const std::vector<std::string> set2000 = {"override", "set", "--core-max-mhz", "2000"};
+    auto none = [](MockBackend&, MockOverrideHost&) {};
+    expectRefused([](MockBackend&, MockOverrideHost& h) { h.key(0)["vbios"] = {kRegBinary, {1, 2, 3}}; }, set2000, 4);
+    expectRefused([](MockBackend&, MockOverrideHost& h) { h.key(0)["romOverride00"] = {kRegBinary, {1}}; }, set2000, 4);
+    expectRefused([](MockBackend&, MockOverrideHost& h) { h.key(0)["EnableGpuFirmware"] = {kRegDword, {0x11, 0, 0, 0}}; },
+                  set2000, 4);
+    expectRefused([](MockBackend& m, MockOverrideHost&) { m.devices[0].driverVersion = "621.01"; }, set2000, 8);
+    expectRefused([](MockBackend& m, MockOverrideHost&) { m.devices[0].vbios = "98.02.2E.00.B2"; }, set2000, 8);
+    expectRefused([](MockBackend& m, MockOverrideHost&) { m.devices[0].pciSubsystemId = 0x205710DE; }, set2000, 8);
+    expectRefused([](MockBackend&, MockOverrideHost& h) { h.elevated = false; }, set2000, 3);
+    expectRefused(none, {"override", "set", "--core-max-mhz", "2001"}, 4);
+    expectRefused(none, {"override", "set", "--core-max-mhz", "-5"}, 4);
+    expectRefused(none, {"override", "set", "--core-max-mhz", "2000", "--core-min-mhz", "10"}, 4);
+    expectRefused(none, {"override", "set", "--core-max-mhz", "2000", "--core-min-mhz", "-2001"}, 4);
+    expectRefused(none, {"override", "set"}, 2);
+    expectRefused(none, {"override", "set", "--core-max-mhz", "1000"}, 4);  // already the range
+    // NVML range differs from the image's (restart pending / unknown table).
+    expectRefused([](MockBackend& m, MockOverrideHost&) { m.offsets[{0, 0}].maxMhz = 1200; }, set2000, 4);
+    // Running image fails its own integrity check.
+    expectRefused([](MockBackend& m, MockOverrideHost&) { m.vbiosImage[SyntheticVbiosOffsets::kClockTable + 20] ^= 1; },
+                  set2000, 4);
+    // Running image is not a GB20x layout nvtune knows.
+    expectRefused([](MockBackend& m, MockOverrideHost&) { m.vbiosImage[SyntheticVbiosOffsets::kClockTable] = 0x40; },
+                  set2000, 4);
+    expectRefused([](MockBackend& m, MockOverrideHost&) { m.failReadVbios = true; }, set2000, 7);
+    // The adapter cannot be found in SetupAPI.
+    expectRefused([](MockBackend&, MockOverrideHost& h) { h.adapters[0].busNumber = 7; }, set2000, 8);
+}
+
+TEST(override_set_write_failure_rolls_back) {
+    auto m = mock();
+    auto h = host();
+    h->failSetValue = true;
+    h->failSetValueName = "vbios";
+    Run r = runO(m, h, {"override", "set", "--core-max-mhz", "2000"});
+    CHECK_EQ(r.code, 5);
+    CHECK_EQ(errorKind(r), std::string("registry_write_failed"));
+    CHECK(!hasValue(*h, "vbios"));
+    CHECK(!hasValue(*h, kMarkerValueName));
+}
+
+TEST(override_set_readback_mismatch_rolls_back) {
+    auto m = mock();
+    auto h = host();
+    h->corruptBinaryOnWrite = true;
+    Run r = runO(m, h, {"override", "set", "--core-max-mhz", "2000"});
+    CHECK_EQ(r.code, 5);
+    CHECK_EQ(errorKind(r), std::string("readback_mismatch"));
+    CHECK(!r.out.get("error").get("detail").get("vbios_matches").asBool());
+    CHECK(!hasValue(*h, "vbios"));
+    CHECK(!hasValue(*h, kMarkerValueName));
+}
+
+TEST(override_set_backup_failure_writes_no_registry) {
+    auto m = mock();
+    auto h = host();
+    h->failWriteFile = true;
+    Run r = runO(m, h, {"override", "set", "--core-max-mhz", "2000"});
+    CHECK_EQ(r.code, 1);
+    CHECK_EQ(errorKind(r), std::string("backup"));
+    CHECK(!hostWrote(*h));
+}
+
+TEST(override_remove_offline_needs_no_driver) {
+    auto m = mock();
+    auto h = host();
+    CHECK_EQ(runO(m, h, {"override", "set", "--core-max-mhz", "2000"}).code, 0);
+    restartWindows(*m, *h);
+    h->adapters[0].present = false;  // e.g. the device failed to start
+    int calls = 0;
+    Run st = runO(m, h, {"override", "status", "--offline"}, &calls);
+    CHECK_EQ(st.code, 0);
+    CHECK_EQ(st.out.get("state").asString(), std::string("stored"));
+    Run r = runO(m, h, {"override", "remove", "--offline"}, &calls);
+    CHECK_EQ(r.code, 0);
+    CHECK_EQ(calls, 0);  // never created a GPU backend
+    CHECK_EQ(r.out.get("backend").asString(), std::string("none"));
+    CHECK(!hasValue(*h, "vbios"));
+    CHECK(!hasValue(*h, kMarkerValueName));
+    // Idempotent.
+    Run again = runO(m, h, {"override", "remove", "--offline"});
+    CHECK_EQ(again.code, 0);
+    CHECK(again.out.get("removed").items().empty());
+    CHECK_EQ(runO(m, h, {"override", "remove", "--offline", "--gpu", "0"}).code, 2);
+}
+
+TEST(override_remove_offline_selects_by_instance) {
+    auto m = mock();
+    auto h = host();
+    DisplayAdapter second = h->adapters[0];
+    second.instanceId = "PCI\\VEN_10DE&DEV_2B85&SUBSYS_176119DA&REV_A1\\4&OTHER&0&0010";
+    second.driverKey = "{4d36e968-e325-11ce-bfc1-08002be10318}\\0002";
+    second.busNumber = 2;
+    h->adapters.push_back(second);
+    CHECK_EQ(runO(m, h, {"override", "remove", "--offline"}).code, 8);
+    Run r = runO(m, h, {"override", "remove", "--offline", "--instance", second.instanceId});
+    CHECK_EQ(r.code, 0);
+    CHECK_EQ(r.out.get("adapter").get("instance_id").asString(), second.instanceId);
+}
+
+TEST(override_remove_refuses_values_it_did_not_write) {
+    auto m = mock();
+    auto h = host();
+    h->key(0)["vbios"] = {kRegBinary, {1, 2, 3}};
+    Run r = runO(m, h, {"override", "remove"});
+    CHECK_EQ(r.code, 4);
+    CHECK(hasValue(*h, "vbios"));
+    CHECK_EQ(runO(m, h, {"override", "status"}).out.get("state").asString(), std::string("foreign_override"));
+
+    auto h2 = host();
+    CHECK_EQ(runO(m, h2, {"override", "set", "--core-max-mhz", "2000"}).code, 0);
+    h2->key(0)["vbios"].data[100] ^= 1;  // another tool rewrote it
+    Run r2 = runO(m, h2, {"override", "remove", "--offline"});
+    CHECK_EQ(r2.code, 4);
+    CHECK(hasValue(*h2, "vbios"));
+    CHECK(hasValue(*h2, kMarkerValueName));
+    CHECK_EQ(runO(m, h2, {"override", "verify"}).code, 4);
+}
+
+TEST(override_remove_cleans_marker_left_alone) {
+    auto m = mock();
+    auto h = host();
+    CHECK_EQ(runO(m, h, {"override", "set", "--core-max-mhz", "2000"}).code, 0);
+    h->key(0).erase("vbios");  // interrupted between the two deletes
+    CHECK_EQ(runO(m, h, {"override", "status"}).out.get("state").asString(), std::string("incomplete"));
+    Run r = runO(m, h, {"override", "remove"});
+    CHECK_EQ(r.code, 0);
+    CHECK(!r.out.get("restart_required").asBool());
+    CHECK(!hasValue(*h, kMarkerValueName));
+}
+
+TEST(override_cut_short_image_needs_rom) {
+    auto m = mock();
+    auto h = host();
+    // The running chain runs past the 1,024,000-byte NvAPI buffer.
+    const Bytes chain = buildSyntheticVbios();
+    const size_t at = kVbiosReadBufferSize - 0x3000;
+    Bytes blob(kVbiosReadBufferSize, 0xFF);
+    std::copy(chain.begin(), chain.begin() + 0x3000, blob.begin() + static_cast<std::ptrdiff_t>(at));
+    m->vbiosImage = blob;
+    Run dump = runO(m, h, {"override", "dump", "--out", "d.rom"});
+    CHECK_EQ(dump.code, 0);
+    CHECK(dump.out.get("image").get("possibly_cut_short").asBool());
+    CHECK(!dump.out.get("image").get("parsed").asBool());
+
+    Run r = runO(m, h, {"override", "set", "--core-max-mhz", "2000"});
+    CHECK_EQ(r.code, 4);
+    CHECK(r.out.get("error").get("message").asString().find("--rom") != std::string::npos);
+
+    // A ROM file that is not the running image.
+    Bytes other = chain;
+    other[0x800] = 1;
+    other[SyntheticVbiosOffsets::kLegacyEnd - 1] = static_cast<uint8_t>(other[SyntheticVbiosOffsets::kLegacyEnd - 1] - 1);
+    h->files["other.rom"] = other;
+    CHECK_EQ(runO(m, h, {"override", "set", "--core-max-mhz", "2000", "--rom", "other.rom"}).code, 4);
+    CHECK_EQ(runO(m, h, {"override", "set", "--core-max-mhz", "2000", "--rom", "missing.rom"}).code, 2);
+    CHECK(!hostWrote(*h));
+
+    Bytes card(0x400, 0xFF);  // a flash dump with a prefix
+    card.insert(card.end(), chain.begin(), chain.end());
+    h->files["card.rom"] = card;
+    Run ok = runO(m, h, {"override", "set", "--core-max-mhz", "2000", "--rom", "card.rom"});
+    CHECK_EQ(ok.code, 0);
+    CHECK_EQ(ok.out.get("base_image").get("source").asString(), std::string("rom_file"));
+    CHECK(h->key(0)["vbios"].data.size() == chain.size());
+
+    // After the restart the driver returns the override cut short the same way.
+    restartWindows(*m, *h);
+    Bytes running(kVbiosReadBufferSize, 0xFF);
+    const Bytes& stored = h->key(0)["vbios"].data;
+    std::copy(stored.begin(), stored.begin() + 0x3000, running.begin() + static_cast<std::ptrdiff_t>(at));
+    m->vbiosImage = running;
+    Run v = runO(m, h, {"override", "verify"});
+    CHECK_EQ(v.code, 0);
+    CHECK_EQ(v.out.get("state").asString(), std::string("active"));
+}
+
+TEST(override_command_line_errors) {
+    auto m = mock();
+    auto h = host();
+    CHECK_EQ(runO(m, h, {"override"}).code, 2);
+    CHECK_EQ(runO(m, h, {"override", "frobnicate"}).code, 2);
+    CHECK_EQ(runO(m, h, {"override", "verify", "--dry-run"}).code, 2);
+    CHECK_EQ(runO(m, h, {"override", "dump", "--dry-run"}).code, 2);
+    CHECK_EQ(runO(m, h, {"override", "status", "--core-max-mhz", "1"}).code, 2);
+    CHECK_EQ(runO(m, h, {"override", "set", "--core-max-mhz", "x"}).code, 2);
+    CHECK_EQ(runO(m, h, {"override", "set", "--core-max-mhz", "2000", "extra"}).code, 2);
+    CHECK(!hostWrote(*h));
+    // The two-argument runApp has no host: override commands fail cleanly.
+    CHECK_EQ(run(m, {"override", "status"}).code, 7);
 }
 
 // ---- command line -----------------------------------------------------------------------------

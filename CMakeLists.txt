@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(nvtune VERSION 0.1.0 LANGUAGES CXX)
+project(nvtune VERSION 0.3.0 LANGUAGES CXX)
 
 if(NOT MSVC)
   message(FATAL_ERROR "nvtune is built with MSVC (Visual Studio 2022, x64). See README.md.")
@@ -28,15 +28,21 @@ add_library(nvtune_core STATIC
   src/core/json.cpp
   src/core/core.cpp
   src/core/app.cpp
+  src/core/hash.cpp
+  src/core/vbios.cpp
+  src/core/override.cpp
   src/mock/mock_backend.cpp
+  src/mock/mock_override_host.cpp
+  src/mock/synthetic_vbios.cpp
 )
 target_compile_options(nvtune_core PRIVATE ${NVTUNE_WARNINGS} ${NVTUNE_HARDENING})
 
 add_executable(nvtune
   src/main.cpp
   src/win/real_backend.cpp
+  src/win/override_host_win.cpp
 )
-target_link_libraries(nvtune PRIVATE nvtune_core)
+target_link_libraries(nvtune PRIVATE nvtune_core setupapi advapi32 shell32 ole32)
 target_compile_options(nvtune PRIVATE ${NVTUNE_WARNINGS} ${NVTUNE_HARDENING})
 target_compile_definitions(nvtune PRIVATE UNICODE _UNICODE)
 target_link_options(nvtune PRIVATE ${NVTUNE_LINK_HARDENING})

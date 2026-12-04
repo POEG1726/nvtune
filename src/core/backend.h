@@ -4,8 +4,9 @@
 // interface, so it is tested without touching a GPU.
 //
 // Every write method here is a single, narrow, runtime-only driver call. There
-// is intentionally no method for voltage limits, VBIOS, fans, XBAR/SYS clocks
-// or anything persisted to firmware/registry (out of scope for phase 1).
+// is intentionally no method for voltage limits, fans, XBAR/SYS clocks or
+// anything persisted to firmware. The VBIOS is only read here; the registry
+// override lives in override_host.h, not in this interface.
 #pragma once
 
 #include <cstdint>
@@ -135,6 +136,14 @@ public:
 
     // Live readings.
     virtual Telemetry getTelemetry() = 0;
+
+    // The VBIOS image the driver is running (NvAPI_GPU_GetVbiosImage, read
+    // only): the registry override once the driver accepted it, otherwise the
+    // card's own image. At most kVbiosReadBufferSize bytes; an image of exactly
+    // that size may have been cut short.
+    virtual std::vector<uint8_t> readVbiosImage() = 0;
 };
+
+constexpr size_t kVbiosReadBufferSize = 0xFA000;  // the only size the driver accepts
 
 }  // namespace nvtune

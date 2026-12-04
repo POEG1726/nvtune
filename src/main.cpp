@@ -15,6 +15,8 @@
 
 #include "core/app.h"
 #include "mock/mock_backend.h"
+#include "mock/mock_override_host.h"
+#include "win/override_host_win.h"
 #include "win/real_backend.h"
 
 static std::string toUtf8(const wchar_t* w) {
@@ -34,10 +36,17 @@ int wmain(int argc, wchar_t** argv) {
     std::vector<std::string> args;
     for (int i = 1; i < argc; ++i) args.push_back(toUtf8(argv[i]));
 
-    nvtune::AppResult r = nvtune::runApp(args, [](bool mock) -> std::shared_ptr<nvtune::IGpuBackend> {
-        if (mock) return std::make_shared<nvtune::MockBackend>();
-        return nvtune::makeRealBackend();
-    });
+    nvtune::AppResult r = nvtune::runApp(
+        args,
+        [](bool mock) -> std::shared_ptr<nvtune::IGpuBackend> {
+            if (mock) return std::make_shared<nvtune::MockBackend>();
+            return nvtune::makeRealBackend();
+        },
+        // --mock never touches the real registry or files: in-memory host.
+        [](bool mock) -> std::shared_ptr<nvtune::IOverrideHost> {
+            if (mock) return std::make_shared<nvtune::MockOverrideHost>();
+            return nvtune::makeWindowsOverrideHost();
+        });
 
     std::fwrite(r.output.data(), 1, r.output.size(), stdout);
     std::fputc('\n', stdout);

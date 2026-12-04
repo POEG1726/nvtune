@@ -313,3 +313,119 @@ mVolt+ --status
 & $nv status                    # offsets.core_note 存在；curve.offset_khz_max = 0
 & $nv reset-stock --power-default
 ```
+
+## 9. 0.3.0 VBIOS override（request_03）
+
+程序文件名是 `nvtune-0.3.0.exe`，和扫描用的 `nvtune.exe`（0.2.1）分开放。下文用 `$nv3 = "C:\path\to\nvtune-0.3.0.exe"`。机制和设计见 [override_mechanism.md](override_mechanism.md)。
+
+对扫描的影响：9.1、9.2 是只读的，随时可以跑（`dump` 只调用一次 NvAPI 读镜像，不写显卡）。9.3 只写注册表，**重启前对显卡没有任何影响**。9.4 需要重启 Windows，会打断扫描，重启前请先和用户确认。
+
+### 9.1 只读：镜像能否解析（管理员 PowerShell）
+
+```powershell
+& $nv3 version                       # 0.3.0
+& $nv3 override dump                 # 存到 %ProgramData%\nvtune\override\dumps\
+& $nv3 override status
+& $nv3 override status --offline
+```
+
+`dump` 要记录的字段：
+- `image.size`、`image.possibly_cut_short`（为 true 说明读出填满了 1,024,000 字节，可能被截断）；
+- `image.parsed`，为 false 时记下 `image.parse_error` 的原文；
+- `image.chain.size`、`image.chain.trailing_bytes`、`image.images` 里四个镜像的起止和 PCI ID；
+- `image.gpc_offset_range`（预期 −1000..1000，与 `status` 的 NVML P0 核心范围相同）、`image.clock_offset_ranges` 全部 9 行；
+- `image.integrity.valid`（预期 true）、`bad_object_ids`、`directory_sha384_ok`、`image_checksums_ok`。
+
+`status` 预期 `state: "none"`、`registry.override_owner: "none"`、`adapter.driver_key` 以 `\0000` 结尾；记下 `current_boot.boot_id`（为 null 时 nvtune 改用开机时间判断是否重启过）。`status --offline` 预期 `backend: "none"`，找到同一个适配器。
+
+`parsed` 为 false、`integrity.valid` 为 false、或 GPC 范围与 NVML 不一致时**到此为止**，把 JSON 发给我。`set` 在这些情况下也会拒绝（退出码 4），不会写任何东西。
+
+### 9.2 只读：dry-run
+
+```powershell
+& $nv3 override set --core-max-mhz 2000 --dry-run
+```
+
+预期退出码 0，`dry_run: true`，并且：
+- `base_image.source = "nvapi"`（如果报错要求 `--rom`，说明镜像被截断，先停下告诉我）；
+- `base_image.gpc_offset_range` = −1000..1000，`override_image.gpc_offset_range` = −1000..2000；
+- `override_image.changed_bytes` 约 100（2 字节范围 + 48 字节对象哈希 + 48 字节目录摘要 + 2 个校验和字节）；
+- `override_image.repairs` 有一条 `object_sha384`、一条 `directory_sha384`、两条 `additive_checksum`；
+- `override_image.integrity.valid = true`；
+- `registry_writes` 只有 `NvtuneVbiosOverride` 和 `vbios` 两项；
+- `restore` 里给出离线撤回命令。
+
+### 9.3 写注册表（不影响正在运行的显卡）
+
+```powershell
+& $nv3 override set --core-max-mhz 2000
+& $nv3 override status                   # state = pending_restart，restarted_since_write = false
+& $nv3 override verify                   # 退出码 0，state = pending_restart，不删除任何东西
+reg query "HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0000" /v NvtuneVbiosOverride
+Get-ChildItem "$env:ProgramData\nvtune\override" -Recurse | Select-Object FullName, Length
+```
+
+预期 `set` 退出码 0、`written: true`、`restart_required: true`；备份目录里有 `original.rom`、`override.rom`、`nvapi-image.bin`、`restore.reg`、`manifest.json`。记下 `backup_dir`。
+
+到这里如果想放弃，直接 `& $nv3 override remove`。只要还没重启过 Windows，驱动就没读过这份镜像，删掉即可，不需要再重启。
+
+### 9.4 重启 Windows（先和用户确认），然后核对
+
+快速启动已关闭，关机再开机和重启都算完整启动。重启后：
+
+```powershell
+& $nv3 override verify
+& $nv3 override status
+& $nv3 status                            # ranges 里核心偏移范围
+```
+
+三种结果：
+1. `verify` 退出码 0、`state: "active"`：`checks.nvml_range_matches` 和 `checks.running_image_matches_stored` 都是 true，NVML P0 核心范围是 −1000..2000。继续 9.5。
+2. `verify` 退出码 5、`kind: "override_not_applied"`：驱动没有按预期运行这份镜像，nvtune 已经删掉两个值。记下 `error.detail.checks` 整段（尤其是 NVML 范围和 `running_image` 的 GPC 范围、sha256），再重启一次，`override status` 应为 `none`。
+3. 显卡起不来（黑屏、设备管理器 Code 43、NVML 加载失败）：
+   - 能进桌面：管理员 PowerShell 里 `& $nv3 override remove --offline`，然后重启；
+   - 进不了桌面：在登录界面按住 Shift 点“重启”（或连续三次启动失败后自动进入恢复环境）→ 疑难解答 → 高级选项 → 启动设置 → 4，进入**安全模式**，同样运行 `override remove --offline`；或双击备份目录里的 `restore.reg`；或 `reg delete`（命令在 `set` 输出的 `restore` 里）；
+   - 都不行：WinRE 命令提示符里 `reg load HKLM\OFF C:\Windows\System32\config\SYSTEM`，删 `HKLM\OFF\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0000` 下的 `vbios` 和 `NvtuneVbiosOverride`，再 `reg unload HKLM\OFF`。
+
+### 9.5 生效测试（空载，短时间）
+
+先确认 0.2.1 发现的 +1000 生效上限是否随 override 移动：
+
+```powershell
+& $nv3 reset-stock --power-default
+& $nv3 curve set --from-uv 850000 --to-uv 900000 --offset-khz 1100000 --dry-run   # 范围现在应允许 +1100
+& $nv3 curve set --from-uv 850000 --to-uv 900000 --offset-khz 1100000
+& $nv3 curve get
+& $nv3 curve reset
+& $nv3 offset --core 1100
+& $nv3 curve get
+& $nv3 offset --core 0
+```
+
+记录：
+- 区段写入的退出码。0 且 readback 写着 “run at base + offset”，说明 +1100 真的生效了；5 且 `clamped_points` 的 `effective_offset_khz` ≈ 1000000，说明生效上限还在 +1000；
+- `offset --core 1100` 之后 `curve get` 里可编辑点的 `offset_khz` 和 `points_clamped`。
+
+稳定性和温度由扫描负责，这里只确认机制。电压上限没有动。
+
+### 9.6 撤回测试
+
+```powershell
+& $nv3 override remove --offline --dry-run   # 离线路径能找到适配器，would_remove 列出两个值
+& $nv3 override remove
+& $nv3 override status                       # registry 里两个值都没了；state = none
+```
+
+再重启一次 Windows，然后 `& $nv3 status`，NVML P0 核心范围应回到 −1000..1000。
+
+### 9.7 记录表
+
+| # | 项目 | 结果 | 备注 |
+|---|---|---|---|
+| 1 | `dump`：size / possibly_cut_short / parsed / GPC 范围 / integrity | | |
+| 2 | `status`：state / driver_key / boot_id | | |
+| 3 | `set --dry-run`：changed_bytes / repairs / integrity | | |
+| 4 | `set`：退出码 / backup_dir | | |
+| 5 | 重启后 `verify`：退出码 / state / NVML 范围 | | |
+| 6 | +1100 区段写入：退出码 / effective_offset_khz | | |
+| 7 | `remove` + 重启后 NVML 范围 | | |

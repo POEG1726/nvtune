@@ -50,22 +50,62 @@
    - 修改后要做三件事：重算覆盖了改动字节的每个对象的 SHA-384，写回该条目 +12 处；重算目录 SHA-384（范围是目录头到数据基址），写到签名数据镜像起点 + 0x209；修正每个改动过的镜像区段末字节的加法校验和，使整个区段的字节和为 0（mod 256）。
    - 签名数据镜像本身的密码学签名没有重做（Vix Editor 也标着 `cryptographic_signature: "not verified"`）。实测驱动在 override 路径上接受这样的镜像：RTX 50 上测过 `gpc_offset_max_mhz`，RTX 4090 上测过 +1200。
 
-## 4. nvtune 的实现方案（等确认后再写）
+## 4. nvtune 的实现（0.3.0）
 
-- `override status`（只读）：
-  - 驱动键里有哪些值（`vbios` 的大小和 sha256，以及从中解析出的 GPC 范围；`romOverrideNN`；`EnableGpuFirmware`；nvtune 自己的标记）；
-  - 正在运行的镜像的 GPC 范围和 sha256（经 NvAPI 读取），以及是否等于注册表里存的那份；
-  - NVML P0 的核心范围；
-  - 判定 override 来源：无、nvtune、mVolt+ 或其他工具。
-- `override set --core-max-mhz N`（N ≤ 2000，`--core-min-mhz` 可选，必须 ≤ 0），步骤如下：
-  1. 设备校验沿用现有规则：5090、子系统 176119DA、VBIOS 98.02.2E.00.B1、驱动 617.42。如果驱动键里已经有不是 nvtune 写的 `vbios` 或 `romOverride*`，**拒绝**，并提示先用 mVolt+ 撤回。
-  2. 用 NvAPI 读正在运行的镜像。如果镜像链超出 1,024,000 字节，就要求用户用 `--rom FILE` 提供自己卡的 ROM（用 nvflash `--save` 或 GPU-Z 导出，这两种都是只读操作）；前 1,024,000 字节必须和读到的一致。
-  3. 写之前对原镜像做全套完整性检查：所有对象的哈希、目录摘要、各镜像校验和。时钟表结构必须完全符合第 3 节，否则拒绝。
-  4. 只改 GPC 行 +5（以及可选的 +3）这几个字节，然后修复哈希、摘要和校验和。再做一次全量校验，并确认除这些字节外**没有任何其他字节变化**；电压、功耗、风扇这些表连读都不读。
-  5. 备份：原镜像、驱动键里相关值的原样（类型加数据），以及一份离线用的 `.reg` 撤回文件，存在 `%ProgramData%\nvtune\override\<时间>\`。
-  6. 写 `vbios`，flush，读回逐字节比较。`EnableGpuFirmware` 不动。
-  7. 输出 `restart_required`。重启以后用 `override verify` 检查两件事：NVML 范围是否等于目标值；NvAPI 读到的镜像是否等于存进去的那份。任一项不对，就自动执行 remove 并返回非 0；这时还需要再重启一次 Windows 才能完全回到原样。如果处在 GSP 模式，可以加 `--restart-gpu`，由 nvtune 调 `pnputil /restart-device` 并在同一进程里核对。
-- `override remove`：按备份恢复驱动键（删掉 `vbios`，或恢复到之前的值），读回确认，提示重启 Windows。加 `--offline` 时完全不碰 NVML 和 NvAPI，只依赖注册表和备份文件，安全模式里也能用。另外还有 `.reg` 文件作为最后的退路。
+代码：`src/core/vbios.*`（解析、完整性、修改，纯字节操作）、`src/core/hash.*`（SHA-256 / SHA-384）、`src/core/override.*`（命令逻辑）、`src/core/override_host.h`（系统接口）、`src/win/override_host_win.cpp`（SetupAPI + 注册表 + 文件）、`src/mock/mock_override_host.*`（内存实现，`--mock` 和单元测试都用它，**`--mock` 不会碰真实注册表**）。
+
+nvtune 只写两个注册表值：
+- `vbios`（REG_BINARY）：修改后的完整镜像链；
+- `NvtuneVbiosOverride`（REG_SZ，JSON）：nvtune 的所有权标记，记录写入镜像的 sha256 和大小、新旧 GPC 范围、底稿的 sha256、写入时间、当时的 BootId 和开机时间、备份目录。它和 `vbios` 在同一个只有管理员能写的键里。
+
+`romOverrideNN` 和 `EnableGpuFirmware` 只读取、报告，从不写、不删。
+
+### 4.1 命令
+
+| 命令 | 写什么 | 说明 |
+|---|---|---|
+| `override dump [--out FILE]` | 只写一个文件 | 用 NvAPI 读正在运行的镜像，报告大小、镜像链、各镜像、GPC 和其他时钟域的范围、完整性；原样存盘。默认存到 `%ProgramData%\nvtune\override\dumps\`。不覆盖已有文件。 |
+| `override status [--offline]` | 无 | 注册表里的值（`vbios` 的大小、sha256、解析出的 GPC 范围、归属）、正在运行的镜像、NVML P0 核心范围、当前 BootId，以及判定 `state`。`--offline` 只看注册表。 |
+| `override set --core-max-mhz N [--core-min-mhz M] [--rom FILE] [--dry-run]` | `NvtuneVbiosOverride`、`vbios` | N 为 0..2000，M 为 −2000..0（默认保持原值）。需要管理员（`--dry-run` 除外）。 |
+| `override verify` | 只在需要撤回时删除上面两个值 | 重启后核对，需要管理员。 |
+| `override remove [--offline] [--instance ID] [--dry-run]` | 删除上面两个值 | `--offline` 不加载 NVML / NvAPI，按硬件 ID 找显卡，安全模式里也能用。 |
+
+`state` 的取值：`none`（无 override）、`pending_restart`（已写入，尚未重启）、`active`（重启后正在运行，NVML 范围也对）、`not_applied`（重启后驱动没在跑它）、`stored`（离线模式下只能看到已存储）、`incomplete`（只剩标记，`remove` 可清掉）、`foreign_override`（`vbios` 或 `romOverride*` 不是 nvtune 写的）。
+
+### 4.2 `override set` 的步骤
+
+1. 设备必须严格是 10DE:2B85、子系统 176119DA、VBIOS 98.02.2E.00.B1、驱动 617.42，否则退出码 8。
+2. 通过 SetupAPI 找到同一总线号、同一硬件 ID 的显示适配器和它的驱动键。
+3. 驱动键里已经有 `vbios`、`romOverride*` 或 nvtune 标记时拒绝（退出码 4），要先撤回并重启；有 `EnableGpuFirmware` 时也拒绝（不是驱动默认模式，nvtune 没有为它做准备）。
+4. 用 NvAPI 读正在运行的镜像，取出镜像链。若读出的数据填满 1,024,000 字节而链还没结束，要求 `--rom FILE`，且文件里的镜像链必须和读到的字节逐字节一致（读到多少比多少）；没有截断时，`--rom` 必须和整条链完全相同。
+5. 严格按 §3 解析；任何一处不符就拒绝。底稿必须通过全部完整性检查。
+6. 底稿里的 GPC 范围必须等于 NVML P0 的核心偏移范围，否则说明有改动在等重启，或者这张表不是 NVML 用的那张，拒绝。
+7. 修改 GPC 行的 s16 最大值（和可选的最小值），修复对象哈希、目录摘要和两个数据区的校验和；再从头解析一遍、做全量完整性检查，并确认**除了这些字节以外没有任何字节变化**、其他时钟域的范围不变。
+8. `--dry-run` 到这里为止，输出计划，不写任何东西。
+9. 备份到 `%ProgramData%\nvtune\override\<UTC 时间>\`：`original.rom`（底稿）、`override.rom`（写入的镜像）、`nvapi-image.bin`（NvAPI 原始读出）、`restore.reg`（删除这两个值）、`manifest.json`。备份失败就停下，注册表不动（退出码 1，`kind: backup`）。
+10. 先写标记，再写 `vbios`，每次写后 `RegFlushKey`；然后逐字节读回。写失败或读回不一致：删掉两个值，读回确认已删除，退出码 5；连删除都失败则退出码 6，并给出手动删除的命令。
+11. 输出 `restart_required: true`。
+
+### 4.3 `override verify`
+
+- 标记里的 BootId 和当前 BootId 相同（取不到 BootId 时，用开机时间是否晚于写入时间判断）：说明还没重启，输出 `pending_restart`，什么都不做。
+- 已重启：读 NVML P0 核心范围和 NvAPI 镜像。两项都对（范围等于目标，正在运行的镜像等于存进去的那份），输出 `active`。
+- 任何一项不对：删除两个值，读回确认，退出码 5（`kind: override_not_applied`），并提示再重启一次 Windows 才能回到原厂镜像；删除失败则退出码 6。
+
+### 4.4 撤回为什么只删除，不恢复
+
+`set` 只在 `vbios`、`romOverride*`、标记都不存在时才写，所以原状态就是“这两个值不存在”，撤回只需删除，不需要读任何备份文件。`%ProgramData%` 下的子目录普通用户也可能写得进去，nvtune 不信任那里的文件，备份只给人看、给人手动用。`remove` 只删 sha256 和标记一致的 `vbios`；如果 `vbios` 被别的工具改过或没有标记，nvtune 拒绝删除，交给写入它的工具。
+
+离线撤回的几条路（都不需要 NVIDIA 驱动）：
+- `nvtune override remove --offline`（安全模式可用）；
+- 双击备份目录里的 `restore.reg`；
+- `reg delete "HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0000" /v vbios /f`，标记同理；
+- WinRE 里加载离线 SYSTEM hive 删除（注意离线 hive 里是 `ControlSet001`，不是 `CurrentControlSet`）。
+
+### 4.5 和最初方案的差别
+
+- 没有做 `--restart-gpu`：目标机是驱动默认模式（没有 `EnableGpuFirmware`），只能重启 Windows。
+- 显存范围以后再加：`patchGpcRange` 之外，解析结果里已经有全部 9 行（GPC、XBAR、DRAM、SYS、VID……）的范围和偏移，加 DRAM 只需要同样的修改和校验流程。
 
 ## 5. 风险
 
@@ -74,7 +114,11 @@
 - 生效以后，+1000 以上的偏移会真的作用到频率上。稳定性和温度要自己扫；电压上限不变（REL、ALT、OV 都没动）。
 - 如果 Windows 开着快速启动，“关机再开机”不会让改动生效或撤回，必须选“重启”。
 
-## 6. 开工前需要在目标机上只读确认
+## 6. 开工前在目标机上的只读确认（12-04 12:10 已完成）
+
+结果：驱动键是 `...\0000`；没有 `vbios`、`romOverride*`、`EnableGpuFirmware`（驱动默认模式，mVolt+ 没在这台机器上存过 override）；快速启动关闭。正在运行的镜像大小未知，用 0.3.0 的 `override dump` 读出。
+
+原始清单：
 
 1. 驱动键里现在有哪些值：
    ```powershell

@@ -53,6 +53,11 @@ public:
     // to 15 MHz steps with a 7 MHz phase (1027, 1822, 1897 ... MHz on 617.42).
     bool quantize15 = false;
 
+    // Running VBIOS image as NvAPI returns it (default: the synthetic chain,
+    // GPC range -1000..+1000 to match the NVML core range above).
+    std::vector<uint8_t> vbiosImage;
+    bool failReadVbios = false;
+
     // ---- failure injection -------------------------------------------------
     std::optional<int32_t> curveClampMaxKhz;   // driver silently clamps point offsets above this
     // Driver stores the point offset as written, but the effective frequency
@@ -98,6 +103,7 @@ public:
     void setCurveOffsets(const std::map<int, int32_t>& offsetsKhz) override;
 
     Telemetry getTelemetry() override;
+    std::vector<uint8_t> readVbiosImage() override;
 
 private:
     void countWrite(const std::string& what);

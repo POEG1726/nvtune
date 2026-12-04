@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include "../core/errors.h"
+#include "synthetic_vbios.h"
 
 namespace nvtune {
 
@@ -39,6 +40,15 @@ MockBackend::MockBackend() {
         p.editable = i != 127;
         points.push_back(p);
     }
+
+    vbiosImage = buildSyntheticVbios();
+}
+
+std::vector<uint8_t> MockBackend::readVbiosImage() {
+    if (failReadVbios) throw driverError("mock: injected NvAPI_GPU_GetVbiosImage failure");
+    std::vector<uint8_t> out = vbiosImage;
+    if (out.size() > kVbiosReadBufferSize) out.resize(kVbiosReadBufferSize);
+    return out;
 }
 
 void MockBackend::countWrite(const std::string& what) {
