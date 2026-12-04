@@ -176,7 +176,7 @@ Json usageJson() {
              "nvtune apply FILE.json",
              "nvtune fabric status                         # XBAR/SYS offsets, voltage fields, ratio, measured clocks (read-only)",
              "nvtune fabric dump [--out DIR]               # save the raw ClkDomains/PropRels blocks (read-only)",
-             "nvtune fabric set [--xbar-mhz N] [--sys-mhz N] [--dry-run]   # also parsed, not yet written: --core-vdemand-mv/--xbar-vdemand-mv/--sys-vdemand-mv (-300..0), --msvdd-clock-ratio (0.5..1.3)",
+             "nvtune fabric set [--xbar-mhz N] [--sys-mhz N] [--core-vdemand-mv MV] [--xbar-vdemand-mv MV] [--sys-vdemand-mv MV] [--msvdd-clock-ratio R] [--dry-run]   # vdemand -300..0 mV, ratio 0.5..1.3 (stock 0.8999)",
              "nvtune override dump [--out FILE]            # save the running VBIOS (NvAPI, read-only; default under %ProgramData%/nvtune/override/dumps) and report its GPC range",
              "nvtune override inspect --rom FILE [--core-max-mhz N [--core-min-mhz M]]   # check a ROM dump (read-only; no driver, no registry)",
              "nvtune override status [--offline]           # registry values, running image, NVML range (read-only)",

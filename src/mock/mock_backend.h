@@ -67,6 +67,13 @@ public:
     bool fabricWriteTouchesOtherDword = false; // driver also changes an unrelated dword
     bool fabricWriteMovesCurve = false;        // driver rewrites the core curve on a ClkDomains write
     uint32_t measureXbarBaseKhz = 1800000, measureSysBaseKhz = 1700000;
+    std::optional<int32_t> coreVdemandClampMinUv;  // driver silently clamps the core vdemand below this
+    std::optional<uint32_t> ratioClampMaxRaw;      // driver silently clamps the ratio raw above this
+    bool failSetPropRels = false;
+    bool ratioWriteTouchesClkDomains = false;      // a PropRels write also moves the XBAR offset
+    // A memory offset write also rewrites the core per-point offsets from the
+    // global core offset (seen on the target with 0.4.0).
+    bool memOffsetRewritesCurve = false;
 
     // ---- failure injection -------------------------------------------------
     std::optional<int32_t> curveClampMaxKhz;   // driver silently clamps point offsets above this

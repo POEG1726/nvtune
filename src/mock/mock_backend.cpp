@@ -49,15 +49,23 @@ MockBackend::MockBackend() {
     writeS32(clkDomains, 0, static_cast<int32_t>(kClkDomainsVersionWord));
     writeS32(clkDomains, kClkDomainsMaskOffset, static_cast<int32_t>(kClkDomainsMask));
     for (int i = 0; i < kEntryCount; ++i) writeS32(clkDomains, entryOffset(i, 0), static_cast<int32_t>(kEntryMarker));
-    // Layouts below are only what nvtune reads in 0.4.0 (version word, stock
-    // ratio somewhere in each block); the offsets are arbitrary.
+    // PropRels as dumped on the target (docs/target_validation.md 10.2):
+    // info record 0 = type 0, GPC(0)->XBAR(1), bidir, default 0xE660 and its
+    // inverse; control relation 0 with the ratio at 0x68.
     propRelsInfo.assign(blockSize(kPropRelsInfoVersionWord), 0);
     writeS32(propRelsInfo, 0, static_cast<int32_t>(kPropRelsInfoVersionWord));
-    writeS32(propRelsInfo, 0x8F0, static_cast<int32_t>(kRatioStockRaw));
+    writeS32(propRelsInfo, 4, 0xF);
+    writeS32(propRelsInfo, 8, 0x3FFF);
+    writeS32(propRelsInfo, kPropRelsInfoRecord0, static_cast<int32_t>(kPropRelsInfoRecord0Type));
+    propRelsInfo[kPropRelsInfoRecord0 + 4] = kPropRelsInfoSrcGpc;
+    propRelsInfo[kPropRelsInfoRecord0 + 5] = kPropRelsInfoDstXbar;
+    propRelsInfo[kPropRelsInfoRecord0 + 6] = kPropRelsInfoBidir;
+    writeS32(propRelsInfo, kPropRelsInfoRatioDefault, static_cast<int32_t>(kRatioStockRaw));
+    writeS32(propRelsInfo, kPropRelsInfoRatioInverse, 0x11C79);
     propRelsControl.assign(blockSize(kPropRelsControlVersionWord), 0);
     writeS32(propRelsControl, 0, static_cast<int32_t>(kPropRelsControlVersionWord));
     writeS32(propRelsControl, kPropRelsControlMaskOffset, static_cast<int32_t>(kPropRelsMask));
-    writeS32(propRelsControl, 0x68, static_cast<int32_t>(kRatioStockRaw));
+    writeS32(propRelsControl, kPropRelsControlRatio, static_cast<int32_t>(kRatioStockRaw));
 }
 
 std::vector<uint8_t> MockBackend::readFabricBlock(FabricBlock b) {
@@ -74,12 +82,30 @@ void MockBackend::writeFabricBlock(FabricBlock b, const std::vector<uint8_t>& bl
     using namespace fabric;
     countWrite(b == FabricBlock::ClkDomainsControl ? "fabric clk_domains" : "fabric prop_rels");
     if (failSetFabric) throw driverError("mock: injected fabric write failure");
-    if (b != FabricBlock::ClkDomainsControl) throw driverError("mock: only ClkDomains writes are modelled");
+    if (b == FabricBlock::PropRelsInfo) throw driverError("mock: NVAPI_NOT_SUPPORTED (info is read-only)");
+    if (b == FabricBlock::PropRelsControl) {
+        if (failSetPropRels) throw driverError("mock: injected PropRels write failure");
+        if (block.size() != propRelsControl.size() ||
+            readS32(block, 0) != static_cast<int32_t>(kPropRelsControlVersionWord))
+            throw driverError("mock: NVAPI_INCOMPATIBLE_STRUCT_VERSION");
+        std::vector<uint8_t> next = block;
+        const uint32_t raw = static_cast<uint32_t>(readS32(next, kPropRelsControlRatio));
+        if (ratioClampMaxRaw && raw > *ratioClampMaxRaw)
+            writeS32(next, kPropRelsControlRatio, static_cast<int32_t>(*ratioClampMaxRaw));
+        if (fabricWriteTouchesOtherDword) writeS32(next, 0x40, readS32(next, 0x40) + 1);
+        if (ratioWriteTouchesClkDomains)
+            writeS32(clkDomains, entryOffset(kEntryXbar, kFreqField),
+                     readS32(clkDomains, entryOffset(kEntryXbar, kFreqField)) + 1000);
+        propRelsControl = next;
+        return;
+    }
     if (block.size() != clkDomains.size() || readS32(block, 0) != static_cast<int32_t>(kClkDomainsVersionWord))
         throw driverError("mock: NVAPI_INCOMPATIBLE_STRUCT_VERSION");
     std::vector<uint8_t> next = block;
     const size_t xo = entryOffset(kEntryXbar, kFreqField);
     if (xbarClampMaxKhz && readS32(next, xo) > *xbarClampMaxKhz) writeS32(next, xo, *xbarClampMaxKhz);
+    const size_t co = entryOffset(kEntryGpc, kCoreVdemandField);
+    if (coreVdemandClampMinUv && readS32(next, co) < *coreVdemandClampMinUv) writeS32(next, co, *coreVdemandClampMinUv);
     if (fabricWriteTouchesOtherDword) writeS32(next, 0x40, readS32(next, 0x40) + 1);
     if (fabricWriteMovesCurve)
         for (auto& p : points)
@@ -139,6 +165,14 @@ void MockBackend::setClockOffset(ClockDomain d, int pstate, int mhz) {
     if (d == ClockDomain::Core && pstate == 0 && globalModel == GlobalModel::PerPoint)
         for (auto& p : points)
             if (p.editable) p.offsetKhz = mhz * 1000;
+    // Target, 0.4.0 feedback: a P0 memory offset write also rewrites the core
+    // per-point offsets from the global core offset.
+    if (d == ClockDomain::Mem && memOffsetRewritesCurve) {
+        auto core = offsets.find({static_cast<int>(ClockDomain::Core), 0});
+        const int coreMhz = core == offsets.end() ? 0 : core->second.currentMhz;
+        for (auto& p : points)
+            if (p.editable) p.offsetKhz = coreMhz * 1000;
+    }
 }
 
 LockState MockBackend::getLockState() {

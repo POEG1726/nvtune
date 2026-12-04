@@ -7,6 +7,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <set>
 
 #include "steps.h"
@@ -669,6 +670,49 @@ Verification verifyCurve(IGpuBackend& b, const std::map<int, int32_t>& expected,
     return v;
 }
 
+std::map<int, int32_t> editablePointOffsets(IGpuBackend& b) {
+    std::map<int, int32_t> m;
+    for (const auto& p : b.getCurve().points)
+        if (p.editable) m[p.index] = p.offsetKhz;
+    return m;
+}
+
+// On 5090 / 617.42 a P0 memory offset write also rewrites the core per-point
+// offsets from the global core offset (0.4.0 target feedback: an apply with a
+// curve and offsets.mem_mhz lost all 127 points). A memory offset write
+// therefore puts back every editable point that moved, to `keep`.
+struct MemCurveGuard {
+    std::optional<std::map<int, int32_t>> keep;  // curve offsets right before the memory write
+    std::string note;                            // why the curve is not guarded
+    int restored = 0;                            // points put back by the last write
+};
+
+void setMemOffsetKeepingCurve(IGpuBackend& b, int pstate, int mhz, MemCurveGuard& g, bool takeSnapshot) {
+    if (takeSnapshot || !g.keep) {
+        g.note.clear();
+        try {
+            g.keep = editablePointOffsets(b);
+        } catch (const std::exception& e) {
+            g.keep.reset();
+            g.note = std::string("core curve unreadable before the memory offset write (") + e.what() +
+                     "); points are not guarded";
+        }
+    }
+    g.restored = 0;
+    b.setClockOffset(ClockDomain::Mem, pstate, mhz);
+    if (!g.keep) return;
+    const auto after = editablePointOffsets(b);
+    std::map<int, int32_t> back;
+    for (const auto& [i, o] : *g.keep) {
+        auto it = after.find(i);
+        if (it == after.end() || it->second != o) back[i] = o;
+    }
+    if (!back.empty()) {
+        b.setCurveOffsets(back);
+        g.restored = static_cast<int>(back.size());
+    }
+}
+
 }  // namespace
 
 Json executePlan(IGpuBackend& backend, const Plan& plan, const Options& opt) {
@@ -1055,8 +1099,14 @@ Json executePlan(IGpuBackend& backend, const Plan& plan, const Options& opt) {
         s.name = std::string("offset_") + domainName(d) + "_p" + std::to_string(ps);
         s.before = offsetJson(d, before);
         s.target = offsetJson(d, value);
-        s.write = [&backend, d, ps, value] { backend.setClockOffset(d, ps, value); };
-        auto check = [&backend, d, ps](int want) {
+        auto guard = std::make_shared<MemCurveGuard>();
+        s.write = [&backend, d, ps, value, guard] {
+            if (d == ClockDomain::Mem)
+                setMemOffsetKeepingCurve(backend, ps, value, *guard, true);
+            else
+                backend.setClockOffset(d, ps, value);
+        };
+        auto check = [&backend, d, ps, guard](int want, bool curve) {
             Verification v;
             int got = backend.getClockOffset(d, ps).currentMhz;
             v.readback = offsetJson(d, got);
@@ -1065,13 +1115,42 @@ Json executePlan(IGpuBackend& backend, const Plan& plan, const Options& opt) {
                 v.message = std::string(domainName(d)) + " offset reads back " + std::to_string(got) +
                             " (NVML MHz), expected " + std::to_string(want);
             }
+            if (d == ClockDomain::Mem && curve) {
+                v.readback.set("curve_points_restored", guard->restored);
+                if (guard->keep) {
+                    int moved = 0;
+                    for (const auto& [i, o] : editablePointOffsets(backend)) {
+                        auto it = guard->keep->find(i);
+                        if (it == guard->keep->end() || it->second != o) ++moved;
+                    }
+                    if (moved && v.ok) {
+                        v.ok = false;
+                        v.message = std::to_string(moved) +
+                                    " core curve point(s) moved with the memory offset write and could not be put back";
+                    }
+                } else if (!guard->note.empty() && v.ok) {
+                    v.verified = false;
+                    v.message = guard->note;
+                }
+            }
             return v;
         };
-        s.verify = [check, value] { return check(value); };
-        s.undo = [&backend, d, ps, before] { backend.setClockOffset(d, ps, before); };
-        s.verifyUndo = [check, before] { return check(before); };
+        s.verify = [check, value] { return check(value, true); };
+        // The undo keeps the curve as it was right before this step's write
+        // (the same as now unless that write failed half way).
+        s.undo = [&backend, d, ps, before, guard] {
+            if (d == ClockDomain::Mem)
+                setMemOffsetKeepingCurve(backend, ps, before, *guard, false);
+            else
+                backend.setClockOffset(d, ps, before);
+        };
+        s.verifyUndo = [check, before] { return check(before, false); };
         offsetSteps.push_back(std::move(s));
     }
+    // Core before memory: a memory step keeps the curve as it found it, so a
+    // core offset (stored as the per-point offsets) must already be written.
+    std::stable_partition(offsetSteps.begin(), offsetSteps.end(),
+                          [](const Step& s) { return s.name.rfind("offset_core", 0) == 0; });
 
     // On 5090 / 617.42 the NVML global core offset is stored as the per-point
     // offsets (feedback_01): writing it after the curve step would overwrite

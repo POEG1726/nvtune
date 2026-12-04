@@ -1,4 +1,5 @@
 // Unit tests: whole commands run against the mock backend. No GPU is touched.
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <iterator>
@@ -630,6 +631,40 @@ TEST(core_offset_and_curve_in_one_request_rejected) {
     f = writeTemp("mem_and_curve", R"({"nvtune_apply":1,"offsets":{"mem_mhz":500},
         "curve":{"points":[{"index":80,"offset_khz":15000}]}})");
     CHECK_EQ(run(m, {"apply", f}).code, 0);
+}
+
+TEST(mem_offset_keeps_curve_when_driver_rewrites_it) {
+    // 0.4.0 on the target: power + lock + 127-point curve + offsets.mem_mhz in
+    // one apply ended in exit 5, the memory write had reset every point.
+    auto m = mock();
+    m->globalModel = MockBackend::GlobalModel::PerPoint;
+    m->memOffsetRewritesCurve = true;
+    std::string f = writeTemp("mem_curve_rewrite", R"({"nvtune_apply":1,"power":{"percent":90},
+        "lock":{"min_mhz":180,"max_mhz":2722},
+        "curve":{"reset_others":true,"points":[{"index":40,"offset_khz":15000},{"index":80,"offset_khz":15000}]},
+        "offsets":{"mem_mhz":0}})");
+    Run r = run(m, {"apply", f});
+    CHECK_EQ(r.code, 0);
+    CHECK_EQ(m->points[40].offsetKhz, 15000);
+    CHECK_EQ(m->points[80].offsetKhz, 15000);
+    const Json& mem = r.out.get("steps").at(3);
+    CHECK_EQ(mem.get("name").asString(), std::string("offset_mem_p0"));
+    CHECK_EQ(mem.get("readback").get("curve_points_restored").asInt(), 2);
+    // A memory offset on its own keeps a curve set earlier.
+    CHECK_EQ(run(m, {"offset", "--mem", "100"}).code, 0);
+    CHECK_EQ(m->points[80].offsetKhz, 15000);
+    CHECK_EQ(off(*m, 1, 0), 200);
+    // A later failure rolls everything back, the curve to its state before the apply.
+    m->failSetLock = true;
+    std::string f2 = writeTemp("mem_curve_rewrite2", R"({"nvtune_apply":1,
+        "curve":{"points":[{"index":60,"offset_khz":15000}]},
+        "offsets":{"mem_mhz":500}, "lock":"release"})");
+    Run r2 = run(m, {"apply", f2});
+    CHECK_EQ(r2.code, 7);
+    CHECK(r2.out.get("error").get("detail").get("rollback").get("ok").asBool());
+    CHECK_EQ(m->points[60].offsetKhz, 0);
+    CHECK_EQ(m->points[80].offsetKhz, 15000);
+    CHECK_EQ(off(*m, 1, 0), 200);
 }
 
 TEST(reset_stock_with_global_stored_per_point) {
@@ -1525,13 +1560,27 @@ TEST(fabric_status_reports_pinned_layout) {
     CHECK_EQ(clk.get("xbar").get("offset_khz").asInt(), 150000);
     CHECK_EQ(clk.get("xbar").get("range").get("max_mhz").asInt(), 500);  // synthetic VBIOS row 1
     CHECK_EQ(clk.get("entries").size(), 8u);
-    CHECK_EQ(r.out.get("voltage_demand").get("status").asString(), std::string("layout_unconfirmed"));
-    CHECK_EQ(r.out.get("prop_rels").get("control").get("stock_ratio_offsets").at(0).asString(),
-             std::string("0x00000068"));
+    CHECK_EQ(r.out.get("voltage_demand").get("core").get("field").asString(), std::string("0x0000023C"));
+    CHECK_EQ(r.out.get("voltage_demand").get("xbar").get("field").asString(), std::string("0x00000544"));
+    CHECK_EQ(r.out.get("voltage_demand").get("sys").get("field").asString(), std::string("0x00000B4C"));
+    CHECK_EQ(r.out.get("voltage_demand").get("core").get("uv").asInt(), 0);
+    const Json& ratio = r.out.get("msvdd_clock_ratio");
+    CHECK_EQ(ratio.get("raw").asString(), std::string("0x0000E660"));
+    CHECK(std::fabs(ratio.get("value").asDouble() - 0.8999) < 1e-9);
+    CHECK(ratio.get("is_default").asBool());
+    CHECK_EQ(r.out.get("prop_rels").get("info").get("record0").get("dst").asInt(), 1);
     CHECK_EQ(r.out.get("measured").get("xbar_khz").asInt(), 1950000);
-    // 'status' carries the same section.
+    // 'status' carries the same values (without the layout details).
+    writeS32(m->clkDomains, fabric::entryOffset(fabric::kEntryXbar, fabric::kVoltField1), -20000);
+    writeS32(m->propRelsControl, fabric::kPropRelsControlRatio, 55706);
     Run st = run(m, {"status"});
-    CHECK_EQ(st.out.get("fabric").get("clk_domains").get("xbar").get("offset_khz").asInt(), 150000);
+    const Json& f = st.out.get("fabric");
+    CHECK_EQ(f.get("clk_domains").get("xbar").get("offset_khz").asInt(), 150000);
+    CHECK(std::fabs(f.get("voltage_demand").get("xbar").get("mv").asDouble() + 20.0) < 1e-9);
+    CHECK(!f.get("voltage_demand").get("xbar").has("field"));
+    CHECK(std::fabs(f.get("msvdd_clock_ratio").get("value").asDouble() - 0.85001) < 1e-9);
+    CHECK(!f.get("msvdd_clock_ratio").get("is_default").asBool());
+    CHECK(!f.has("prop_rels"));
     CHECK_EQ(m->writeCount, 0);
 }
 
@@ -1637,36 +1686,154 @@ TEST(fabric_write_failure_leaves_block) {
     CHECK_EQ(fabricKhz(*m, fabric::kEntryXbar), 0);
 }
 
-TEST(fabric_vdemand_and_ratio_checked_then_refused) {
+static int32_t clkField(MockBackend& m, int entry, size_t field) {
+    return readS32(m.clkDomains, fabric::entryOffset(entry, field));
+}
+
+static uint32_t ratioRawOf(MockBackend& m) {
+    return static_cast<uint32_t>(readS32(m.propRelsControl, fabric::kPropRelsControlRatio));
+}
+
+TEST(fabric_vdemand_range_checked) {
     auto m = mock();
     Run up = run(m, {"fabric", "set", "--core-vdemand-mv", "10"});
     CHECK_EQ(up.code, 4);
     CHECK(problemContaining(up, "only lowering"));
     Run low = run(m, {"fabric", "set", "--xbar-vdemand-mv", "-301"});
     CHECK_EQ(low.code, 4);
-    Run pending = run(m, {"fabric", "set", "--sys-vdemand-mv", "-20", "--xbar-mhz", "100"});
-    CHECK_EQ(pending.code, 4);
-    CHECK(problemContaining(pending, "not written by this version"));
-    Run ratio = run(m, {"fabric", "set", "--msvdd-clock-ratio", "1.4"});
-    CHECK_EQ(ratio.code, 4);
-    CHECK(problemContaining(ratio, "outside 0.5..1.3"));
-    Run ratioOk = run(m, {"fabric", "set", "--msvdd-clock-ratio", "0.85"});
-    CHECK_EQ(ratioOk.code, 4);
-    CHECK(problemContaining(ratioOk, "PropRels"));
+    CHECK(problemContaining(low, "-300..0"));
+    // One bad value refuses the whole request, valid fields included.
+    Run mixed = run(m, {"fabric", "set", "--sys-vdemand-mv", "-20", "--xbar-mhz", "100", "--core-vdemand-mv", "1"});
+    CHECK_EQ(mixed.code, 4);
     CHECK_EQ(m->writeCount, 0);
+}
+
+TEST(fabric_vdemand_written_to_calibrated_fields) {
+    auto m = mock();
+    Run r = run(m, {"fabric", "set", "--core-vdemand-mv", "-10", "--xbar-vdemand-mv", "-20", "--sys-vdemand-mv",
+                    "-30", "--xbar-mhz", "-15"});
+    CHECK_EQ(r.code, 0);
+    CHECK_EQ(m->writeCount, 1);  // one ClkDomains write for all four fields
+    // The offsets mVolt+ changed on the target (docs/target_validation.md 10.2).
+    CHECK_EQ(readS32(m->clkDomains, 0x23C), -10000);
+    CHECK_EQ(readS32(m->clkDomains, 0x544), -20000);
+    CHECK_EQ(readS32(m->clkDomains, 0xB4C), -30000);
+    CHECK_EQ(readS32(m->clkDomains, 0x53C), -15000);
+    // The other voltage fields of those entries are untouched.
+    CHECK_EQ(clkField(*m, fabric::kEntryGpc, fabric::kVoltField1), 0);
+    CHECK_EQ(clkField(*m, fabric::kEntryXbar, fabric::kVoltField0), 0);
+    CHECK_EQ(clkField(*m, fabric::kEntrySys, fabric::kVoltField0), 0);
+    const Json& st = r.out.get("steps").at(0);
+    CHECK_EQ(st.get("name").asString(), std::string("fabric_clocks"));
+    CHECK_EQ(st.get("readback").get("core_vdemand_uv").asInt(), -10000);
+    CHECK_EQ(st.get("readback").get("sys_vdemand_uv").asInt(), -30000);
+    CHECK_EQ(st.get("before").get("xbar_vdemand_uv").asInt(), 0);
+    // Back to 0.
+    CHECK_EQ(run(m, {"fabric", "set", "--core-vdemand-mv", "0", "--xbar-vdemand-mv", "0", "--sys-vdemand-mv", "0"})
+                 .code,
+             0);
+    CHECK_EQ(readS32(m->clkDomains, 0x23C), 0);
+    CHECK_EQ(readS32(m->clkDomains, 0xB4C), 0);
+}
+
+TEST(fabric_vdemand_readback_mismatch_rolls_back) {
+    auto m = mock();
+    m->coreVdemandClampMinUv = -50000;
+    Run r = run(m, {"fabric", "set", "--core-vdemand-mv", "-100", "--xbar-mhz", "50"});
+    CHECK_EQ(r.code, 5);
+    CHECK(r.out.get("error").get("message").asString().find("core voltage demand") != std::string::npos);
+    CHECK_EQ(readS32(m->clkDomains, 0x23C), 0);
+    CHECK_EQ(fabricKhz(*m, fabric::kEntryXbar), 0);
+    CHECK(r.out.get("error").get("detail").get("rollback").get("ok").asBool());
+}
+
+TEST(fabric_ratio_written_and_verified) {
+    auto m = mock();
+    Run r = run(m, {"fabric", "set", "--msvdd-clock-ratio", "0.85"});
+    CHECK_EQ(r.code, 0);
+    CHECK_EQ(ratioRawOf(*m), 55706u);  // what mVolt+ wrote for 0.85 on the target
+    CHECK_EQ(m->writeCount, 1);
+    const Json& st = r.out.get("steps").at(0);
+    CHECK_EQ(st.get("name").asString(), std::string("fabric_ratio"));
+    CHECK_EQ(st.get("before").get("ratio_raw").asString(), std::string("0x0000E660"));
+    CHECK(std::fabs(st.get("readback").get("ratio").asDouble() - 0.85001) < 1e-9);
+    // mVolt+'s stock value 0.8999 is the driver default 0xE660 exactly.
+    CHECK_EQ(run(m, {"fabric", "set", "--msvdd-clock-ratio", "0.8999"}).code, 0);
+    CHECK_EQ(ratioRawOf(*m), 0xE660u);
+    // 0.9 is not the default.
+    CHECK_EQ(run(m, {"fabric", "set", "--msvdd-clock-ratio", "0.9"}).code, 0);
+    CHECK_EQ(ratioRawOf(*m), 58982u);
+    CHECK_EQ(run(m, {"fabric", "set", "--msvdd-clock-ratio", "1.3"}).code, 0);
+    CHECK_EQ(ratioRawOf(*m), 85197u);
+    // The ClkDomains block and the info block are untouched.
+    auto fresh = MockBackend();
+    CHECK(m->clkDomains == fresh.clkDomains);
+    CHECK(m->propRelsInfo == fresh.propRelsInfo);
+}
+
+TEST(fabric_ratio_range_and_layout_checked) {
+    auto m = mock();
+    CHECK(problemContaining(run(m, {"fabric", "set", "--msvdd-clock-ratio", "1.31"}), "outside 0.5..1.3"));
+    CHECK(problemContaining(run(m, {"fabric", "set", "--msvdd-clock-ratio", "0.49"}), "outside 0.5..1.3"));
+    auto m2 = mock();
+    m2->propRelsInfo[fabric::kPropRelsInfoRecord0 + 5] = 3;  // relation 0 is not GPC->XBAR
+    Run r2 = run(m2, {"fabric", "set", "--msvdd-clock-ratio", "0.85"});
+    CHECK_EQ(r2.code, 4);
+    CHECK(problemContaining(r2, "record 0"));
+    CHECK(run(m2, {"fabric", "status"}).out.get("msvdd_clock_ratio").has("error"));
+    auto m3 = mock();
+    writeS32(m3->propRelsControl, 0, 0x00020760);
+    Run r3 = run(m3, {"fabric", "set", "--msvdd-clock-ratio", "0.85"});
+    CHECK_EQ(r3.code, 4);
+    CHECK(problemContaining(r3, "version word"));
+    CHECK_EQ(m->writeCount + m2->writeCount + m3->writeCount, 0);
+}
+
+TEST(fabric_ratio_mismatch_and_side_effects_roll_back) {
+    auto m = mock();
+    m->ratioClampMaxRaw = 0xE660;
+    Run r = run(m, {"fabric", "set", "--msvdd-clock-ratio", "1.1"});
+    CHECK_EQ(r.code, 5);
+    CHECK_EQ(ratioRawOf(*m), 0xE660u);
+    // A ratio write that also moved the XBAR offset: rolled back, both blocks restored.
+    auto m2 = mock();
+    m2->ratioWriteTouchesClkDomains = true;
+    Run r2 = run(m2, {"fabric", "set", "--msvdd-clock-ratio", "0.85"});
+    CHECK_EQ(r2.code, 5);
+    CHECK(r2.out.get("error").get("message").asString().find("ClkDomains") != std::string::npos);
+    CHECK_EQ(ratioRawOf(*m2), 0xE660u);
+    CHECK_EQ(fabricKhz(*m2, fabric::kEntryXbar), 0);
+    CHECK(r2.out.get("error").get("detail").get("rollback").get("ok").asBool());
+    // Another dword of the control block.
+    auto m3 = mock();
+    m3->fabricWriteTouchesOtherDword = true;
+    Run r3 = run(m3, {"fabric", "set", "--msvdd-clock-ratio", "0.85"});
+    CHECK_EQ(r3.code, 5);
+    CHECK(r3.out.get("error").get("message").asString().find("other dword") != std::string::npos);
+    CHECK_EQ(ratioRawOf(*m3), 0xE660u);
+    // The write call fails.
+    auto m4 = mock();
+    m4->failSetPropRels = true;
+    CHECK_EQ(run(m4, {"fabric", "set", "--msvdd-clock-ratio", "0.85", "--xbar-mhz", "100"}).code, 7);
+    CHECK_EQ(ratioRawOf(*m4), 0xE660u);
+    CHECK_EQ(fabricKhz(*m4, fabric::kEntryXbar), 0);
 }
 
 TEST(apply_with_fabric_section) {
     auto m = mock();
     std::string path = writeTemp("fabric", R"({"nvtune_apply": 1, "offsets": {"mem_mhz": 1000},
-        "fabric": {"xbar_mhz": 250, "sys_mhz": 100}})");
+        "fabric": {"xbar_mhz": 250, "sys_mhz": 100, "core_vdemand_mv": -10, "xbar_vdemand_mv": -20,
+                   "sys_vdemand_mv": -30, "msvdd_clock_ratio": 0.85}})");
     Run r = run(m, {"apply", path});
     CHECK_EQ(r.code, 0);
     const Json& steps = r.out.get("steps");
-    CHECK_EQ(steps.size(), 2u);
+    CHECK_EQ(steps.size(), 3u);
     CHECK_EQ(steps.at(1).get("name").asString(), std::string("fabric_clocks"));
-    CHECK_EQ(r.out.get("final_check").size(), 2u);
+    CHECK_EQ(steps.at(2).get("name").asString(), std::string("fabric_ratio"));
+    CHECK_EQ(r.out.get("final_check").size(), 3u);
     CHECK_EQ(fabricKhz(*m, fabric::kEntryXbar), 250000);
+    CHECK_EQ(readS32(m->clkDomains, 0x544), -20000);
+    CHECK_EQ(ratioRawOf(*m), 55706u);
     // A failing later step rolls the fabric write back too (lock release is last).
     auto m2 = mock();
     m2->lockMax = 2500;
@@ -1684,17 +1851,30 @@ TEST(reset_stock_resets_fabric_offsets) {
     auto m = mock();
     writeS32(m->clkDomains, fabric::entryOffset(fabric::kEntryXbar, fabric::kFreqField), 150000);
     writeS32(m->clkDomains, fabric::entryOffset(fabric::kEntrySys, fabric::kFreqField), -30000);
-    writeS32(m->clkDomains, fabric::entryOffset(fabric::kEntryXbar, fabric::kVoltField1), -20000);
+    writeS32(m->clkDomains, 0x23C, -10000);  // core vdemand
+    writeS32(m->clkDomains, 0x544, -20000);  // xbar vdemand
+    writeS32(m->clkDomains, 0xB4C, 15000);   // sys vdemand raised by another tool
+    writeS32(m->clkDomains, fabric::entryOffset(fabric::kEntryGpc, fabric::kVoltField1), -5000);  // not owned
+    writeS32(m->propRelsControl, fabric::kPropRelsControlRatio, 55706);
     Run r = run(m, {"reset-stock", "--power-default"});
     CHECK_EQ(r.code, 0);
     CHECK_EQ(fabricKhz(*m, fabric::kEntryXbar), 0);
     CHECK_EQ(fabricKhz(*m, fabric::kEntrySys), 0);
-    CHECK(r.out.get("reset_notes").at(0).asString().find("not reset by this version") != std::string::npos);
-    // Already at 0: no fabric step.
+    CHECK_EQ(readS32(m->clkDomains, 0x23C), 0);
+    CHECK_EQ(readS32(m->clkDomains, 0x544), 0);
+    CHECK_EQ(readS32(m->clkDomains, 0xB4C), 0);
+    CHECK_EQ(ratioRawOf(*m), 0xE660u);
+    // The field nvtune does not own is reported and left as it is.
+    CHECK_EQ(clkField(*m, fabric::kEntryGpc, fabric::kVoltField1), -5000);
+    CHECK(r.out.get("reset_notes").at(0).asString().find("does not own") != std::string::npos);
+    // Already stock: no fabric step.
     auto m2 = mock();
     Run r2 = run(m2, {"reset-stock", "--power-default"});
     CHECK_EQ(r2.code, 0);
-    for (const auto& s : r2.out.get("steps").items()) CHECK(s.get("name").asString() != "fabric_clocks");
+    for (const auto& s : r2.out.get("steps").items()) {
+        CHECK(s.get("name").asString() != "fabric_clocks");
+        CHECK(s.get("name").asString() != "fabric_ratio");
+    }
 }
 
 TEST(reset_stock_skips_unreadable_fabric) {
@@ -1703,7 +1883,9 @@ TEST(reset_stock_skips_unreadable_fabric) {
     off(*m, 0, 0) = 100;
     Run r = run(m, {"reset-stock", "--power-default"});
     CHECK_EQ(r.code, 0);
-    CHECK(r.out.get("reset_notes").at(0).asString().find("fabric clocks not reset") != std::string::npos);
+    CHECK(r.out.get("reset_notes").at(0).asString().find("fabric clocks and voltage demand not reset") !=
+          std::string::npos);
+    CHECK(r.out.get("reset_notes").at(1).asString().find("MSVDD clock ratio not reset") != std::string::npos);
     CHECK_EQ(off(*m, 0, 0), 0);
 }
 

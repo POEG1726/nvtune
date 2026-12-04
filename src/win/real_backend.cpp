@@ -393,15 +393,31 @@ public:
 
     void writeFabricBlock(FabricBlock b, const std::vector<uint8_t>& block) override {
         requireNvapiGpu();
-        // 0.4.0 writes the ClkDomains block only; the PropRels ratio field is
-        // not confirmed yet, and the info block is read-only by nature.
-        if (b != FabricBlock::ClkDomainsControl)
-            throw driverError("nvtune " + std::string(kToolVersion) + " does not write the PropRels blocks");
-        if (block.size() != fabric::blockSize(fabric::kClkDomainsVersionWord))
-            throw driverError("ClkDomains block to write has the wrong size");
+        // Control blocks only, written back whole as read (core/fabric.cpp
+        // changes only the calibrated fields). The info block is read-only.
+        uint32_t id = 0, word = 0;
+        const char* what = "";
+        switch (b) {
+            case FabricBlock::ClkDomainsControl:
+                id = fabric::ID_ClkDomainsSetControl;
+                word = fabric::kClkDomainsVersionWord;
+                what = "ClkDomainsSetControl";
+                break;
+            case FabricBlock::PropRelsControl:
+                id = fabric::ID_PropRelsSetControl;
+                word = fabric::kPropRelsControlVersionWord;
+                what = "PropRelsSetControl";
+                break;
+            case FabricBlock::PropRelsInfo:
+                throw driverError("the PropRels info block is read-only");
+        }
+        if (block.size() != fabric::blockSize(word)) throw driverError(std::string(what) + ": block has the wrong size");
+        uint32_t got = 0;
+        std::memcpy(&got, block.data(), 4);
+        if (got != word) throw driverError(std::string(what) + ": block has the wrong version word");
         std::vector<uint8_t> buf(kFabricCapacity, 0);
         std::memcpy(buf.data(), block.data(), block.size());
-        nvapiCheck(callGpu(fabric::ID_ClkDomainsSetControl, buf.data()), "ClkDomainsSetControl");
+        nvapiCheck(callGpu(id, buf.data()), what);
     }
 
     uint32_t measureClockKhz(uint32_t domainBit) override {

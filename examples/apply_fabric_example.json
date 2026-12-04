@@ -1,6 +1,6 @@
 {
   "nvtune_apply": 1,
-  "comment": "placeholder values; XBAR/SYS offsets only (0.4.0)",
+  "comment": "placeholder values (0.4.1): vdemand only lowers (-300..0 mV); ratio 0.5..1.3, stock 0.8999",
   "lock": { "min_mhz": 180, "max_mhz": 2722 },
-  "fabric": { "xbar_mhz": 100, "sys_mhz": 0 }
+  "fabric": { "xbar_mhz": 100, "sys_mhz": 0, "core_vdemand_mv": 0, "xbar_vdemand_mv": -20, "sys_vdemand_mv": 0, "msvdd_clock_ratio": 0.8999 }
 }

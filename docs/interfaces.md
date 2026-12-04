@@ -219,15 +219,15 @@ struct ClientLockTableV1 { uint32_t version, flags, count; ClientLockEntry entri
 | `setClockOffset` | `nvmlDeviceSetClockOffsets`（图形或显存，指定 P-state） |
 | `setLockedClocks` / `resetLockedClocks` | `nvmlDeviceSetGpuLockedClocks` / `nvmlDeviceResetGpuLockedClocks` |
 | `setCurveOffsets` | NVAPI `0x0733E009`（ClkVfPointsSetControl） |
-| `writeFabricBlock` | NVAPI `0xD14B69CF`（ClkDomainsSetControl），0.4.0 起；只写 ClkDomains 块，真实后端拒绝写 PropRels 块 |
+| `writeFabricBlock` | NVAPI `0xD14B69CF`（ClkDomainsSetControl，0.4.0 起）、`0xEF3D20EA`（PropRelsSetControl，0.4.1 起）；PropRels 信息块只读，真实后端拒绝写 |
 
-可以用下面的命令自查，结果应当只有上表这几处（NVML 的 3 个 setter、1 个 reset，NVAPI 的 2 个 SetControl；fabric 的 ID 定义在 `src/core/fabric.h`，其中 PropRels 的 `ID_PropRelsSetControl` 在 0.4.0 里没有调用处）：
+可以用下面的命令自查，结果应当只有上表这几处（NVML 的 3 个 setter、1 个 reset，NVAPI 的曲线 SetControl 和 fabric 的两个 SetControl；fabric 的 ID 定义在 `src/core/fabric.h`）：
 
 ```powershell
 Select-String -Path src\win\*.cpp -Pattern '"nvml[A-Za-z]*(Set|Reset)[A-Za-z]*"|ID_[A-Za-z]*Set[A-Za-z]*'
 ```
 
-电压边界、OCP、风扇、Video 时钟、显存锁频、电压锁（`0x39442CFB`）都没有写入路径。VBIOS override 只写注册表（override_mechanism.md）。XBAR / SYS 时钟只改 ClkDomains 块里那两个频率字段（§7），同一块里的电压字段 0.4.0 不写。上面这些调用都只改驱动的运行时状态，不写固件或注册表（曲线控制是否在重启后保留，见“未确认”第 5 条）。
+电压边界、OCP、风扇、Video 时钟、显存锁频、电压锁（`0x39442CFB`）都没有写入路径。VBIOS override 只写注册表（override_mechanism.md）。fabric 只改 ClkDomains 块里两个频率字段和三个标定过的电压需求字段，以及 PropRels 控制块里的一个比例字段（§7）；同一块里的其他字段不写，写入后核对它们没变。上面这些调用都只改驱动的运行时状态，不写固件或注册表（曲线控制是否在重启后保留，见“未确认”第 5 条）。
 
 ## 5. 目标机实测已确认（feedback_01，2026-12-04）
 
@@ -286,9 +286,9 @@ Select-String -Path src\win\*.cpp -Pattern '"nvml[A-Za-z]*(Set|Reset)[A-Za-z]*"|
 8. **原厂基准会漂移。** LACT 的注释说 base 曲线随负载、温度变化，只适合展示和校验。所以单调性检查和区段写入的“抬高”计算用的都是写入当时的快照。目标机上低压段（450 mV 起的约 50 个点）的 base 都是 180 MHz，是被夹在下限的平台。
 9. ~~显存偏移的 2 倍关系。~~ 已确认，见 §5a 第 3 条。
 
-## 7. Fabric：XBAR / SYS 时钟、电压需求、MSVDD 时钟比例（0.4.0，request_04）
+## 7. Fabric：XBAR / SYS 时钟、电压需求、MSVDD 时钟比例（0.4.0 / 0.4.1，request_04）
 
-代码：[src/core/fabric.h](../src/core/fabric.h)（常量和出处）、[src/core/fabric.cpp](../src/core/fabric.cpp)（布局检查、写入步骤），真实调用在 [src/win/real_backend.cpp](../src/win/real_backend.cpp)。mVolt+ 只作功能参照（它的文档说明了每项的含义），没有反编译。
+代码：[src/core/fabric.h](../src/core/fabric.h)（常量和出处）、[src/core/fabric.cpp](../src/core/fabric.cpp)（布局检查、写入步骤），真实调用在 [src/win/real_backend.cpp](../src/win/real_backend.cpp)。mVolt+ 只作功能参照（它的文档说明了每项的含义）和标定时的对照（§7.6），没有反编译。
 
 ### 7.1 出处
 
@@ -307,8 +307,11 @@ Select-String -Path src\win\*.cpp -Pattern '"nvml[A-Za-z]*(Set|Reset)[A-Za-z]*"|
 | `+0x00` | 版本字 `0x000261A4`（版本 2，0x61A4 字节）。响应里不是这个值就拒绝 |
 | `+0x08` | 域掩码，请求时写 `0xFF` |
 | `+0x124 + i × 0x304` | 第 i 项。开头的 u32 在 Blackwell 上是 `0x0F`；nvtune 要求第 0、1、3 项都是 |
-| 项内 `+0x114` | s32，该域的时钟偏移，kHz。**XBAR = 第 1 项，SYS = 第 3 项**（0.4.0 写这两个字段） |
-| 项内 `+0x118`、`+0x11C` | s32，µV。电压字段，含义**未确认**：Green Curve 写第 0 项的 `+0x118` 被驱动接受，写第 1 项的 `+0x11C` 被拒（状态 −1）；rtx5090-xbar-control 把第 1 项的 `+0x11C` 当作 XBAR 的 MSVDD 偏移；LACT 在 RM 结构里按“轨 0 / 轨 1”排列。哪个字段对应 mVolt+ 的 core / xbar / sys vdemand，要在目标机上标定（target_validation.md §10.2） |
+| 项内 `+0x114` | s32，该域的时钟偏移，kHz。**XBAR = 第 1 项（`0x53C`），SYS = 第 3 项（`0xB44`）**。目标机标定确认（§7.6） |
+| 项内 `+0x118` | s32，µV，轨 0（NVVDD）的电压需求。**core vdemand = 第 0 项的 `+0x118`（`0x23C`）**。目标机标定确认 |
+| 项内 `+0x11C` | s32，µV，轨 1（MSVDD）的电压需求。**xbar vdemand = 第 1 项的 `+0x11C`（`0x544`），sys vdemand = 第 3 项的 `+0x11C`（`0xB4C`）**。目标机标定确认 |
+
+三个参考资料原先的说法：Green Curve 写第 0 项的 `+0x118` 被驱动接受、写第 1 项的 `+0x11C` 被拒（状态 −1，RTX 5070 / 610.88；目标机上 mVolt+ 写同一字段成功）；rtx5090-xbar-control 把第 1 项的 `+0x11C` 当作 XBAR 的 MSVDD 偏移；LACT 在 RM 结构里按“轨 0 / 轨 1”排列。标定结果和 LACT 的轨序一致。注意 core 在 `+0x118`，不是 `+0x11C`。nvtune 不写的另外三个电压字段（第 0 项 `+0x11C`、第 1 / 3 项 `+0x118`）在所有 dump 里都是 0。
 
 请求缓冲区清零、大小 0x20000（比声明的大，和两个参考实现一样）。读不需要管理员，写需要。
 
@@ -316,15 +319,40 @@ Select-String -Path src\win\*.cpp -Pattern '"nvml[A-Za-z]*(Set|Reset)[A-Za-z]*"|
 
 - GET_INFO 版本字 `0x00015798`；控制块版本字 `0x0001075C`，掩码在 `+0x04`，请求 `0xFF`。
 - 比例是 U16.16，原厂 `0xE660`（0.89990234375；mVolt+ 显示 0.8999）。
-- 控制块里比例字段的位置**未确认**：rtx5090-xbar-control 用“项起点 0x64、步长 0x108、项内 +4”，同时又靠搜索 `0xE660` 来定位；LACT 的 RM 布局是另一套。0.4.0 只报告两块里等于 `0xE660` 的位置（`fabric status` 的 `prop_rels.*.stock_ratio_offsets`），不写。真实后端对 PropRels 块的写入直接拒绝。
+- GET_INFO 块（只读）：`+0x04` = `0xF`，`+0x08` = `0x3FFF`。第 0 条记录在 `0x8E8`：u32 类型 0，然后字节 源 0（GPC）、目标 1（XBAR）、双向 1、填充 0；`0x8F0` 是默认比例 `0xE660`，`0x8F4` 是它的倒数 `0x11C79`。整块里 `0xE660` 只出现在 `0x8F0`。LACT 说 GPC→XBAR 关系的类型是 3，目标机上读到的是 0；nvtune 按目标机实测检查，不对就拒绝。
+- 控制块：`+0x04` 掩码 `0xFF`；关系 0 从 `0x64` 开始（u32 0），**比例在 `0x68`**（与 rtx5090-xbar-control 的“起点 0x64、项内 +4”一致）。目标机标定确认（§7.6）。
+- 写入（0.4.1）：读控制块，只改 `0x68`，整块写回，读回核对 `0x68`、块里其他字、信息块、ClkDomains 块和核心曲线都没变。请求值与信息块默认值相差不到 0.00005 时写默认值本身（0.8999 → `0xE660`），否则写 `round(R × 65536)`。`reset-stock` 恢复成信息块里的默认值。
 
 ### 7.4 `CLK_MEASURE`（`0x527FC458`，只读）
 
 12 字节：`{版本字 0x0001000C, 域位, kHz}`。nvtune 读 GPC（`0x1`）、XBAR（`0x2`）、SYS（`0x4`）的实际频率，放在 `fabric status` 和写入的读回里，只作参考。两份资料对“哪一位是 XBAR”有一处说法不同（LACT #1147 的 RM 命令号里 XBAR 是域 2），Windows NvAPI 这边两份 Windows 实现一致，按 `0x2` = XBAR。目标机上以 §10 的实测为准。
 
-### 7.5 未确认（0.4.0）
+### 7.5 未确认 / 已确认
 
-1. 617.42 是否接受这些版本字（参考实现验证到 610.88；Green Curve 的只读探测在 Blackwell 上成功）。§10.1 的只读命令会直接回答。
-2. vdemand 的字段、MSVDD 比例的字段：§10.2 用 mVolt+ 作对照标定，一次改一项，比较前后的原始块。
-3. 写入 ClkDomains 块时，GPC 那一项的频率字段原样写回，驱动会不会把它当作一次全局核心偏移，改写曲线。nvtune 写入后核对曲线的点偏移，变了就撤回（单元测试覆盖），但真实行为要在目标机上看。
-4. XBAR 偏移对实际频率的作用：空载时 XBAR 可能不动，要在负载下看 `measured.xbar_khz`。
+1. ~~617.42 是否接受这些版本字。~~ 已确认：三个块的读取和 ClkDomains 写入在目标机上都成功（target_validation.md §10.5）。PropRels 的写入 mVolt+ 在目标机上做过；nvtune 0.4.1 的写入待 §11 确认。
+2. ~~vdemand 的字段、MSVDD 比例的字段。~~ 已标定，见 §7.6。
+3. ~~写入 ClkDomains 块时驱动会不会改写曲线。~~ 目标机上 nvtune 0.4.0 写 XBAR −15 MHz 后曲线点偏移不变（§10.3）。
+4. XBAR 偏移对实际频率的作用：空载时 XBAR 可能不动，要在负载下看 `measured.xbar_khz`。仍未在负载下测。
+5. vdemand 和比例写入后实际电压 / 频率的变化：nvtune 只核对字段读回，不核对效果；效果由 gpuctl 那边的测量判断。
+
+### 7.6 目标机标定（2026-12-04 15:34–15:35，空载）
+
+用户同意后做的一次性标定（target_validation.md §10.2）：mVolt+ 每次只设一项，nvtune 0.4.0 用 `fabric dump` 只读存下三个块，再设回原厂。我把每个 dump 和第 0 步逐字比较过，结果是每项只改了一个字：
+
+| 步 | mVolt+ 设置 | 改动的位置 | 值 |
+|---|---|---|---|
+| 1 | `--xbar-offset -15` | ClkDomains `0x53C`（第 1 项 `+0x114`） | 0 → −15000 |
+| 2 | `--sys-offset -30` | ClkDomains `0xB44`（第 3 项 `+0x114`） | 0 → −30000 |
+| 3 | `--core-vdemand -10` | ClkDomains `0x23C`（第 0 项 `+0x118`） | 0 → −10000 |
+| 4 | `--xbar-vdemand -20` | ClkDomains `0x544`（第 1 项 `+0x11C`） | 0 → −20000 |
+| 5 | `--sys-vdemand -30` | ClkDomains `0xB4C`（第 3 项 `+0x11C`） | 0 → −30000 |
+| 6 | `--msvdd-clock-ratio 0.85` | PropRels 控制块 `0x68` | 58976（`0xE660`）→ 55706 |
+| 7 | 全部回原厂（比例设 `0.8999`） | 无 | 三个块与第 0 步逐字节相同 |
+
+PropRels 信息块在所有步骤里都没变。mVolt+ 同时报告的 `msvdd_clock_ratio` 是 0.85001（= 55706 / 65536），`voltage_demand_rail_domains` 是 Core 1、Xbar 3、SYS 3。之后 nvtune 0.4.0 写 XBAR −15 MHz 得到的 ClkDomains 块与第 1 步 mVolt+ 写出的逐字节相同（SHA-256 前缀 `1e0111c3d528`）。
+
+## 8. 显存偏移连带重写核心曲线（0.4.0 实测，0.4.1 处理）
+
+目标机上一个 apply 文件同时有功耗、锁频 180..2722、127 点曲线（`reset_others`）和 `offsets.mem_mhz: 0` 时，曲线那一步写完读回正常，显存偏移那一步之后最后复查发现 127 个点都不等于请求值，整体撤回，退出码 5。分开成两个事务（先显存，再曲线）就正常。说明 P0 显存偏移的写入（`nvmlDeviceSetClockOffsets`，显存域）会连带把核心逐点偏移按全局核心偏移重写一遍（§5a 第 1 条：全局核心偏移就存在逐点偏移里）。
+
+0.4.1 的处理（`src/core/core.cpp` 的 `setMemOffsetKeepingCurve`）：写显存偏移前读下所有可编辑点的偏移，写完再读，变了的点用 `setCurveOffsets` 写回；读回时核对曲线与写入前一致（`readback.curve_points_restored` 是写回的点数）。撤回显存偏移时同样处理。同一请求里核心偏移排在显存偏移之前。模拟后端用 `memOffsetRewritesCurve` 模拟这个行为并有单元测试；真实效果待 target_validation.md §11 确认。

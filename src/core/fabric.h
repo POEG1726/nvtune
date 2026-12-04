@@ -1,6 +1,6 @@
-// Fabric clocks: XBAR / SYS clock offsets (NVAPI private ClkDomains*), the
-// per-domain voltage demand fields in the same block, and the GPC->XBAR
-// clock propagation ratio (NVAPI private PropRels*).
+// Fabric clocks: XBAR / SYS clock offsets and the per-domain voltage demand
+// (NVAPI private ClkDomains*), and the GPC->XBAR clock propagation ratio that
+// mVolt+ calls the MSVDD clock ratio (NVAPI private PropRels*).
 //
 // Sources (facts only, no code copied; see docs/interfaces.md section 7):
 //   [GC]   aufkrawall/green-curve (MIT), docs/gpu_backend.md "XBAR/SYS ClkDomains"
@@ -14,12 +14,21 @@
 //          surfaces on Linux RM; stock ratio 0xE660 = 0.8999.
 //   VBIOS clock table (nvtune's own parser): rows GPC 0, XBAR 1, DRAM 2,
 //          SYS 3, VID 4 on the target ROM - the same indices as the entries.
+//   Target calibration 2026-12-04 (docs/target_validation.md 10.2): mVolt+
+//          set one value at a time, nvtune dumped the raw blocks; every
+//          setting changed exactly one dword:
+//            XBAR offset -15 MHz      -> ClkDomains 0x53C (entry 1 +0x114) = -15000
+//            SYS offset -30 MHz       -> ClkDomains 0xB44 (entry 3 +0x114) = -30000
+//            core vdemand -10 mV      -> ClkDomains 0x23C (entry 0 +0x118) = -10000
+//            xbar vdemand -20 mV      -> ClkDomains 0x544 (entry 1 +0x11C) = -20000
+//            sys vdemand -30 mV       -> ClkDomains 0xB4C (entry 3 +0x11C) = -30000
+//            MSVDD clock ratio 0.85   -> PropRels control 0x68 = 55706 (U16.16)
+//          and returning to stock gave byte-identical blocks. The info block
+//          never changed; its record 0 (0x8E8) is GPC(0)->XBAR(1), bidir, with
+//          the default ratio 0xE660 at 0x8F0.
 //
-// What is pinned and written by this version: the XBAR and SYS frequency
-// offsets. The voltage demand fields and the ratio field are read and
-// reported, but not written, until a calibration on the target shows which
-// field mVolt+'s --core/--xbar/--sys-vdemand and --msvdd-clock-ratio change
-// (the sources disagree on the voltage fields).
+// The voltage fields are per rail: +0x118 is rail 0 (NVVDD, the core rail),
+// +0x11C is rail 1 (MSVDD, which carries XBAR and SYS).
 #pragma once
 
 #include <cstddef>
@@ -63,8 +72,8 @@ constexpr size_t kEntryStride = 0x304;
 constexpr int kEntryCount = 8;           // entries the 0xFF mask selects
 constexpr uint32_t kEntryMarker = 0x0F;  // u32 at the start of every Blackwell entry
 constexpr size_t kFreqField = 0x114;     // s32 kHz, clock offset of the domain
-constexpr size_t kVoltField0 = 0x118;    // s32 uV, meaning not confirmed on the target
-constexpr size_t kVoltField1 = 0x11C;    // s32 uV, meaning not confirmed on the target
+constexpr size_t kVoltField0 = 0x118;    // s32 uV, voltage demand on rail 0 (NVVDD)
+constexpr size_t kVoltField1 = 0x11C;    // s32 uV, voltage demand on rail 1 (MSVDD)
 
 constexpr int kEntryGpc = 0;
 constexpr int kEntryXbar = 1;
@@ -72,7 +81,24 @@ constexpr int kEntrySys = 3;
 
 constexpr uint32_t kMeasureGpc = 0x1, kMeasureXbar = 0x2, kMeasureSys = 0x4;
 
+// Voltage demand fields written by nvtune (calibrated, see above).
+constexpr size_t kCoreVdemandField = kVoltField0;  // on entry kEntryGpc
+constexpr size_t kXbarVdemandField = kVoltField1;  // on entry kEntryXbar
+constexpr size_t kSysVdemandField = kVoltField1;   // on entry kEntrySys
+
 constexpr uint32_t kRatioStockRaw = 0xE660;  // 0.89990234375, U16.16
+
+// ---- PropRels layout (calibrated) -------------------------------------------
+constexpr size_t kPropRelsInfoRecord0 = 0x8E8;  // u32 type, then u8 src, u8 dst, u8 bidir, u8 pad
+constexpr uint32_t kPropRelsInfoRecord0Type = 0;
+constexpr uint8_t kPropRelsInfoSrcGpc = 0, kPropRelsInfoDstXbar = 1, kPropRelsInfoBidir = 1;
+constexpr size_t kPropRelsInfoRatioDefault = 0x8F0;  // U16.16, the driver default of relation 0
+constexpr size_t kPropRelsInfoRatioInverse = 0x8F4;  // U16.16, 1 / default (reported only)
+constexpr size_t kPropRelsControlEntry0 = 0x64;      // u32 0 on the target
+constexpr size_t kPropRelsControlRatio = 0x68;       // U16.16, GPC->XBAR ratio of relation 0
+// A requested ratio this close to the info default is written as the default
+// raw value (mVolt+ shows 0xE660 as 0.8999, which is not llround(0.8999*65536)).
+constexpr double kRatioDefaultSnap = 0.00005;
 
 // The hard limits of the request (request_04): voltage demand may only be
 // lowered; the ratio stays in 0.5..1.3.
@@ -100,13 +126,19 @@ struct FabricRequest {
 
 // Throws a driver error unless the block has the pinned V2 layout.
 void checkClkDomainsLayout(const std::vector<uint8_t>& block);
+// Throw a driver error unless the PropRels blocks have the calibrated layout.
+// The info check returns the default ratio raw of relation 0.
+uint32_t checkPropRelsInfoLayout(const std::vector<uint8_t>& info);
+void checkPropRelsControlLayout(const std::vector<uint8_t>& control);
+// Raw U16.16 value nvtune writes for a requested ratio.
+uint32_t ratioRaw(double ratio, uint32_t defaultRaw);
 
 int32_t readS32(const std::vector<uint8_t>& b, size_t off);
 void writeS32(std::vector<uint8_t>& b, size_t off, int32_t v);
 
 // Read-only report. full = false ('status', which scripts call often): the
-// XBAR/SYS offsets and measured clocks only, without the VBIOS read and the
-// PropRels calls.
+// written values and measured clocks only, without the VBIOS read, the
+// entries list and the layout details.
 Json buildFabricStatus(IGpuBackend& backend, bool full = true);
 
 // Validates the request against the ranges read from the device (running
@@ -115,8 +147,9 @@ Json buildFabricStatus(IGpuBackend& backend, bool full = true);
 void planFabric(IGpuBackend& backend, const FabricRequest& req, std::vector<Step>& steps,
                 std::vector<std::string>& problems, std::vector<std::string>& warnings);
 
-// reset-stock: the fabric part of the request (only the offsets that are not
-// already 0). Never throws: an unreadable block adds a warning and nothing.
+// reset-stock: the fabric part of the request (offsets and voltage demands
+// that are not 0, the ratio if it is not the driver default). Never throws:
+// an unreadable block adds a warning and nothing for that block.
 FabricRequest fabricStockRequest(IGpuBackend& backend, std::vector<std::string>& warnings);
 
 // Saves the raw blocks (read-only) under outDir (default: a time-stamped

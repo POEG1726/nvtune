@@ -545,13 +545,108 @@ mVolt+ 的命令行参数名（`--xbar-offset`、`--sys-offset`、`--core-vdeman
 
 ### 10.5 记录表
 
+结果来自 调用方在目标机上的空载测试（2026-12-04 15:34 前后）。标定的 dump 我逐字比较过。
+
 | # | 项目 | 结果 | 备注 |
 |---|---|---|---|
-| 1 | `fabric status`：版本字 / layout / 范围 / 标记 / 电压字段 / 比例位置 / 实测频率 | | |
-| 2 | `status` 的 fabric 一节 | | |
-| 3 | 标定 1–2：XBAR / SYS 偏移改的字段 | | |
-| 4 | 标定 3–5：vdemand 改的字段和数值 | | |
-| 5 | 标定 6：比例改的位置和数值 | | |
-| 6 | 标定 7 与 0 是否逐字节相同 | | |
-| 7 | 10.3 nvtune 写 XBAR / SYS：退出码 / 读回 / 曲线不变 / 与 mVolt+ 的块是否相同 | | |
-| 8 | 10.4 reset-stock、锁频下限 180 时空载是否降频 | | |
+| 1 | `fabric status`：版本字 / layout / 范围 / 标记 / 电压字段 / 比例位置 / 实测频率 | 通过 | 三个块读取成功，版本字符合；`0xE660` 在信息块 `0x8F0`、控制块 `0x68`；原厂时电压字段都是 0 |
+| 2 | `status` 的 fabric 一节 | 通过 | |
+| 3 | 标定 1–2：XBAR / SYS 偏移改的字段 | 通过 | `0x53C` = −15000，`0xB44` = −30000（与 0.4.0 写的字段相同） |
+| 4 | 标定 3–5：vdemand 改的字段和数值 | 已确定 | core `0x23C`（第 0 项 `+0x118`）= −10000；xbar `0x544`（第 1 项 `+0x11C`）= −20000；sys `0xB4C`（第 3 项 `+0x11C`）= −30000；单位 µV |
+| 5 | 标定 6：比例改的位置和数值 | 已确定 | 控制块 `0x68`：58976 → 55706（0.85，U16.16）；信息块不变 |
+| 6 | 标定 7 与 0 是否逐字节相同 | 是 | 三个块的 SHA-256 都相同 |
+| 7 | 10.3 nvtune 写 XBAR / SYS：退出码 / 读回 / 曲线不变 / 与 mVolt+ 的块是否相同 | 通过 | 退出码 0，读回 −15000，曲线点偏移不变；`11_nvtune_xbar` 与 `01_xbar_off` 的 ClkDomains 块逐字节相同 |
+| 8 | 10.4 reset-stock、锁频下限 180 时空载是否降频 | 通过 | reset-stock 把 fabric 归零，功耗墙 517.5 W；`lock --core 0,2722` 退出码 4（预期）；`lock --core 180,2722` 后空载 P8 / 180 MHz / 0.80 V；释放后 min / max 为 null |
+
+另外在 gpuctl 的实际使用中发现：一个 apply 文件里同时有曲线和 `offsets.mem_mhz` 时，显存偏移的写入把 127 个曲线点都冲回去了，最后复查发现后整体撤回，退出码 5。0.4.1 已处理，见 interfaces.md §8 和下面的 11.4。
+
+## 11. 0.4.1：vdemand、MSVDD 比例，以及显存偏移不再冲掉曲线
+
+程序文件名 `nvtune-0.4.1.exe`，下文用 `$nv41 = "C:\path\to\nvtune-0.4.1.exe"`。和 0.4.0 相比：
+
+- `fabric set` 和 apply 的 `fabric` 一节开放 `--core-vdemand-mv` / `--xbar-vdemand-mv` / `--sys-vdemand-mv`（`core_vdemand_mv` 等，−300..0）和 `--msvdd-clock-ratio`（`msvdd_clock_ratio`，0.5..1.3），写入 10.2 标定出的字段；
+- `reset-stock` 也把 vdemand 归零、把比例恢复成驱动默认值；
+- `status` 的 `fabric` 一节增加 `voltage_demand` 和 `msvdd_clock_ratio`；
+- 显存偏移写入时，曲线被驱动连带改动的点会被写回。
+
+其他命令和 0.4.0 相同。全部在空载下做；写入幅度都很小，写完马上归零。
+
+### 11.1 只读（管理员 PowerShell）
+
+```powershell
+& $nv41 version                 # 0.4.1
+& $nv41 fabric status
+& $nv41 status
+```
+
+`fabric status` 预期：
+- `voltage_demand.core.field = "0x0000023C"`，`xbar.field = "0x00000544"`，`sys.field = "0x00000B4C"`，三个 `uv` 都是 0；
+- `msvdd_clock_ratio.raw = "0x0000E660"`，`value = 0.8999`，`default_raw = "0x0000E660"`，`is_default = true`；
+- `prop_rels.info.record0`：`offset "0x000008E8"`，`type 0`，`src 0`，`dst 1`，`bidir 1`，`default_raw "0x0000E660"`，`inverse_raw "0x00011C79"`；
+- 没有 `error` / `layout_error`。
+
+`status` 的 `fabric` 一节有同样的 `voltage_demand`（只有 `mv` / `uv`）和 `msvdd_clock_ratio`。
+
+任何一项报错或布局不对，到此为止，把 JSON 发给我。这种情况下对应的写入会被拒绝，不会写。
+
+### 11.2 vdemand（空载）
+
+```powershell
+& $nv41 --dry-run fabric set --core-vdemand-mv -10 --xbar-vdemand-mv -20 --sys-vdemand-mv -30
+& $nv41 fabric set --core-vdemand-mv -10 --xbar-vdemand-mv -20 --sys-vdemand-mv -30
+#   预期 0；steps[0].name = "fabric_clocks"；readback：core_vdemand_uv -10000，xbar -20000，sys -30000
+& $nv41 fabric dump --out C:\fab\21_nvtune_vd
+& $nv41 fabric set --core-vdemand-mv 0 --xbar-vdemand-mv 0 --sys-vdemand-mv 0
+& $nv41 fabric set --core-vdemand-mv 5         # 预期退出码 4（只允许降）
+& $nv41 curve get                              # 曲线点偏移和写入前相同
+```
+
+可选（由你决定）：`21_nvtune_vd\clk_domains_control.bin` 里应当正好是 `0x23C`、`0x544`、`0xB4C` 三个字和原厂不同。写的同时可以用 mVolt+ 或 `status` 看 `telemetry.core_voltage_uv` 有没有变化（空载时核心电压可能被 P8 的下限夹住，看不出来不算失败）。
+
+### 11.3 MSVDD 比例（空载）
+
+```powershell
+& $nv41 --dry-run fabric set --msvdd-clock-ratio 0.85
+& $nv41 fabric set --msvdd-clock-ratio 0.85    # 预期 0；steps[0].name = "fabric_ratio"；readback.ratio_raw = "0x0000D99A"（55706）
+& $nv41 fabric dump --out C:\fab\22_nvtune_ratio
+& $nv41 fabric set --msvdd-clock-ratio 0.8999  # 回原厂；readback.ratio_raw = "0x0000E660"
+& $nv41 fabric status                          # msvdd_clock_ratio.is_default = true
+```
+
+`22_nvtune_ratio\prop_rels_control.bin` 应当和 10.2 的 `06_ratio\prop_rels_control.bin` 的 SHA-256 相同（nvtune 和 mVolt+ 写出的是同一块数据）。
+
+退出码 5 时看 `error.detail.steps[0].readback`：`other_changed_dwords` 是块里别的字变了，`changed_in_clk_domains` / `changed_in_prop_rels_info` 是另一个块被连带改了，`message` 里提到 curve 是核心曲线变了。都已经撤回，把 JSON 发给我。
+
+### 11.4 曲线和显存偏移在同一个 apply 里（0.4.0 失败的那种组合）
+
+用 0.4.0 失败时的同一份文件（功耗 90%、锁频 180..2722、127 点曲线、`offsets.mem_mhz: 0`）：
+
+```powershell
+& $nv41 --dry-run apply C:\path\to\that_file.json
+& $nv41 apply C:\path\to\that_file.json
+#   预期 0；offset_mem_p0 一步的 readback.curve_points_restored 是写回的点数（驱动冲掉了几个就是几个，可能是 127）；
+#   final_check 全部 ok
+& $nv41 curve get                              # 点偏移等于文件里的值
+```
+
+然后把 `mem_mhz` 换成 +100 再跑一次，确认显存偏移生效（`status` 里 `offsets.pstates[0].mem.nvml_mhz` 读到 200），曲线仍然等于文件里的值。最后 `reset-stock` 回原厂。
+
+如果这一项失败（退出码 5 或 6），gpuctl 继续用拆成两个事务的办法，把 JSON 发给我。
+
+### 11.5 reset-stock
+
+```powershell
+& $nv41 fabric set --xbar-mhz -15 --core-vdemand-mv -10 --msvdd-clock-ratio 0.85
+& $nv41 reset-stock --power-percent 90
+#   输出里有 fabric_clocks 和 fabric_ratio 两步；之后 fabric status：xbar 0，三个 vdemand 0，比例 is_default = true
+```
+
+### 11.6 记录表
+
+| # | 项目 | 结果 | 备注 |
+|---|---|---|---|
+| 1 | 11.1 `fabric status` / `status`：vdemand 字段、比例、record0 | | |
+| 2 | 11.2 vdemand 写入：退出码 / 读回 / 只有三个字变 / 曲线不变 / 升高被拒 | | |
+| 3 | 11.3 比例写入：退出码 / 读回 55706 / 与 mVolt+ 的块是否相同 / 回原厂 | | |
+| 4 | 11.4 曲线 + 显存偏移同一个 apply：退出码 / `curve_points_restored` / 曲线读回 / 显存 +100 生效 | | |
+| 5 | 11.5 reset-stock 恢复 vdemand 和比例 | | |
