@@ -46,7 +46,7 @@ bool matchAt(const Bytes& b, size_t at, const char* s, size_t n) {
 
 // One PCIR ("55 AA") or NPDS ("VN") image at a 512-byte boundary; size from
 // the data structure (+0x10, 512-byte blocks), as the editor reads it.
-bool readImage(const Bytes& b, size_t start, RomImage& img) {
+bool readImage(const Bytes& b, size_t start, RomImage& img, bool allowTruncated) {
     if (start + 0x1A > b.size()) return false;
     const bool pcir = b[start] == 0x55 && b[start + 1] == 0xAA;
     const bool npds = b[start] == 'V' && b[start + 1] == 'N';
@@ -61,18 +61,19 @@ bool readImage(const Bytes& b, size_t start, RomImage& img) {
     const uint16_t hsize = rd16(b, header + 0x0A);
     const size_t size = static_cast<size_t>(rd16(b, header + 0x10)) * 512;
     img.end = start + size;
-    if (hsize < 0x18 || !size || img.end > b.size() || header + hsize > img.end) return false;
+    if (hsize < 0x18 || !size || header + hsize > img.end || header + hsize > b.size()) return false;
+    if (img.end > b.size() && !allowTruncated) return false;
     img.type = b[header + 0x14];
     img.last = (b[header + 0x15] & 0x80) != 0;
     img.npds = npds;
     return true;
 }
 
-std::vector<RomImage> scanImages(const Bytes& b) {
+std::vector<RomImage> scanImages(const Bytes& b, bool allowTruncated) {
     std::vector<RomImage> out;
     for (size_t at = 0; at + 0x1A <= b.size(); at += 512) {
         RomImage img;
-        if (readImage(b, at, img)) out.push_back(img);
+        if (readImage(b, at, img, allowTruncated)) out.push_back(img);
     }
     for (size_t i = 1; i < out.size(); ++i)
         if (out[i - 1].end > out[i].start) fail("overlapping ROM images at " + hexOff(out[i].start));
@@ -80,8 +81,9 @@ std::vector<RomImage> scanImages(const Bytes& b) {
 }
 
 // End of the chain starting at `start`: NPDE (when present) overrides the
-// block count and the last-image flag.
-size_t chainEnd(const Bytes& b, size_t start) {
+// block count and the last-image flag. allowShort: the last image may extend
+// past the buffer (its declared end is returned).
+size_t chainEnd(const Bytes& b, size_t start, bool allowShort = false) {
     size_t at = start;
     for (;;) {
         if (at + 0x1A > b.size()) fail("image chain truncated at " + hexOff(at) + " (no image marked last)");
@@ -100,7 +102,10 @@ size_t chainEnd(const Bytes& b, size_t start) {
                 if (rd16(b, npde + 6) >= 0x0B) last = (b[npde + 0x0A] & 0x80) != 0;
             }
         }
-        if (!blocks || at + blocks * 512 > b.size()) fail("the image at " + hexOff(at) + " has an invalid length");
+        if (!blocks) fail("the image at " + hexOff(at) + " has an invalid length");
+        if (at + blocks * 512 > b.size() && !(allowShort && last))
+            fail("the image at " + hexOff(at) + " has an invalid length (it ends at " + hexOff(at + blocks * 512) +
+                 ", past the end of the data at " + hexOff(b.size()) + ")");
         at += blocks * 512;
         if (last) return at;
     }
@@ -286,6 +291,14 @@ Json IntegrityReport::toJson() const {
     j.set("bad_object_ids", bad);
     j.set("directory_sha384_ok", directoryDigestOk);
     j.set("image_checksums_ok", imageChecksumsOk);
+    j.set("partial", partial);
+    if (partial) {
+        Json un = Json::array();
+        for (uint32_t id : unavailableObjectIds) un.push(static_cast<unsigned>(id));
+        j.set("objects_not_in_readout", un);
+        j.set("consistent_so_far", consistent());
+        j.set("note", "partial read-out: the objects listed and the last image's checksum could not be checked");
+    }
     j.set("cryptographic_signature", "not verified");
     return j;
 }
@@ -315,9 +328,19 @@ std::pair<size_t, size_t> findImageChain(const Bytes& blob, uint16_t device) {
     return {start, chainEnd(blob, start)};
 }
 
-VbiosLayout parseGb20x(const Bytes& b) {
+ChainRange locateChain(const Bytes& blob, uint16_t device) {
+    ChainRange r;
+    r.start = findLegacyImage(blob, device);
+    Bytes tail(blob.begin() + static_cast<std::ptrdiff_t>(r.start), blob.end());
+    r.declaredEnd = r.start + chainEnd(tail, 0, true);
+    r.complete = r.declaredEnd <= blob.size();
+    r.end = r.complete ? r.declaredEnd : blob.size();
+    return r;
+}
+
+VbiosLayout parseGb20x(const Bytes& b, bool partial) {
     VbiosLayout l;
-    std::vector<RomImage> imgs = scanImages(b);
+    std::vector<RomImage> imgs = scanImages(b, partial);
     std::vector<RomImage> legacy;
     for (const auto& i : imgs)
         if (!i.npds && i.type == 0 && i.vendor == 0x10DE) legacy.push_back(i);
@@ -339,24 +362,45 @@ VbiosLayout parseGb20x(const Bytes& b) {
     l.ext = next(l.meta.end, true, 0xE0, "extended data (NPDS)");
     if (l.ext.vendor != 0x10DE || !l.ext.last || l.ext.device != l.meta.device)
         fail("extended data image identity or last-image flag is inconsistent");
-    if (chainEnd(b, 0) != l.ext.end) fail("the image chain does not end at the extended data image");
-    if (b.size() != l.ext.end) fail("bytes follow the image chain");
+    for (const RomImage* i : {&l.legacy, &l.efi, &l.meta})
+        if (i->end > b.size()) fail("the image at " + hexOff(i->start) + " is not complete");
+    if (chainEnd(b, 0, partial) != l.ext.end) fail("the image chain does not end at the extended data image");
+    if (partial) {
+        if (b.size() >= l.ext.end) fail("the chain is complete; parse it as a complete chain");
+    } else if (b.size() != l.ext.end) {
+        fail("bytes follow the image chain");
+    }
+    l.partial = partial;
+    l.available = b.size();
     parseDirectory(b, l);
     auto tokens = parseBit(b, l.legacy);
     parseClockRanges(b, l, bitPointer(b, l, tokens, 'C', 8));
     return l;
 }
 
+size_t VbiosLayout::identifyingPrefix() const {
+    const DirObject* clock = nullptr;
+    for (const auto& o : objects)
+        if (o.data <= clockTable && clockTable < o.data + o.size) clock = &o;
+    return std::max(meta.end, clock ? clock->data + clock->size : meta.end);
+}
+
 IntegrityReport checkIntegrity(const Bytes& b, const VbiosLayout& l) {
     IntegrityReport r;
+    r.partial = l.partial;
     for (const auto& o : l.objects) {
+        if (o.data + o.size > b.size()) {
+            r.unavailableObjectIds.push_back(o.id);
+            continue;
+        }
         auto h = sha384(b.data() + o.data, o.size);
         if (std::memcmp(h.data(), b.data() + o.hashOffset, 48) != 0) r.badObjectIds.push_back(o.id);
     }
     auto d = sha384(b.data() + l.directoryHeader, l.directoryDataBase - l.directoryHeader);
     r.directoryDigestOk = std::memcmp(d.data(), b.data() + l.digestOffset, 48) == 0;
     r.imageChecksumsOk = sum8(b, l.legacy.start, l.legacy.end) == 0 && sum8(b, l.efi.start, l.efi.end) == 0 &&
-                         sum8(b, l.meta.start, l.meta.end) == 0 && sum8(b, l.ext.start, l.ext.end) == 0;
+                         sum8(b, l.meta.start, l.meta.end) == 0 &&
+                         (l.partial || sum8(b, l.ext.start, l.ext.end) == 0);
     return r;
 }
 
@@ -461,17 +505,22 @@ Json analyzeVbios(const Bytes& blob, uint16_t device) {
     j.set("size", static_cast<unsigned long long>(blob.size()));
     j.set("sha256", sha256Hex(blob.data(), blob.size()));
     try {
-        auto range = findImageChain(blob, device);
-        Bytes chain(blob.begin() + static_cast<std::ptrdiff_t>(range.first),
-                    blob.begin() + static_cast<std::ptrdiff_t>(range.second));
+        const ChainRange range = locateChain(blob, device);
+        Bytes chain(blob.begin() + static_cast<std::ptrdiff_t>(range.start),
+                    blob.begin() + static_cast<std::ptrdiff_t>(range.end));
         Json cj = Json::object();
-        cj.set("start", static_cast<unsigned long long>(range.first));
-        cj.set("end", static_cast<unsigned long long>(range.second));
+        cj.set("start", static_cast<unsigned long long>(range.start));
+        cj.set("end", static_cast<unsigned long long>(range.end));
         cj.set("size", static_cast<unsigned long long>(chain.size()));
         cj.set("sha256", sha256Hex(chain.data(), chain.size()));
-        cj.set("trailing_bytes", static_cast<unsigned long long>(blob.size() - range.second));
+        cj.set("complete", range.complete);
+        cj.set("declared_size", static_cast<unsigned long long>(range.declaredEnd - range.start));
+        cj.set("trailing_bytes", static_cast<unsigned long long>(blob.size() - range.end));
+        if (!range.complete)
+            cj.set("note", "the data ends inside the last image of the chain (the driver's copy can be partial); "
+                           "it identifies the image but cannot be stored as an override");
         j.set("chain", cj);
-        VbiosLayout l = parseGb20x(chain);
+        VbiosLayout l = parseGb20x(chain, !range.complete);
         Json ij = Json::object();
         ij.set("legacy", imageJson(l.legacy));
         ij.set("efi", imageJson(l.efi));
@@ -479,6 +528,7 @@ Json analyzeVbios(const Bytes& blob, uint16_t device) {
         ij.set("extended_data", imageJson(l.ext));
         j.set("images", ij);
         j.set("object_count", static_cast<int>(l.objects.size()));
+        j.set("identifying_prefix", static_cast<unsigned long long>(l.identifyingPrefix()));
         j.set("clock_table_offset", static_cast<unsigned long long>(l.clockTable));
         Json rows = Json::array();
         for (const auto& r : l.clockRanges) {

@@ -1,5 +1,7 @@
 // Unit tests: whole commands run against the mock backend. No GPU is touched.
 #include <cstdio>
+#include <cstdlib>
+#include <iterator>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -1310,22 +1312,36 @@ TEST(override_remove_cleans_marker_left_alone) {
     CHECK(!hasValue(*h, kMarkerValueName));
 }
 
-TEST(override_cut_short_image_needs_rom) {
+// The driver's copy that NvAPI returns can end inside the last image (5090 /
+// 617.42: 458,240 of 875,520 bytes). It identifies the image, but the
+// override must be the whole chain, so set needs --rom.
+static void partialReadoutCase(size_t cut, bool fillBuffer) {
     auto m = mock();
     auto h = host();
-    // The running chain runs past the 1,024,000-byte NvAPI buffer.
     const Bytes chain = buildSyntheticVbios();
-    const size_t at = kVbiosReadBufferSize - 0x3000;
-    Bytes blob(kVbiosReadBufferSize, 0xFF);
-    std::copy(chain.begin(), chain.begin() + 0x3000, blob.begin() + static_cast<std::ptrdiff_t>(at));
+    Bytes blob;
+    size_t at = 0;
+    if (fillBuffer) {
+        at = kVbiosReadBufferSize - cut;
+        blob.assign(kVbiosReadBufferSize, 0xFF);
+        std::copy(chain.begin(), chain.begin() + static_cast<std::ptrdiff_t>(cut),
+                  blob.begin() + static_cast<std::ptrdiff_t>(at));
+    } else {
+        blob.assign(chain.begin(), chain.begin() + static_cast<std::ptrdiff_t>(cut));
+    }
     m->vbiosImage = blob;
     Run dump = runO(m, h, {"override", "dump", "--out", "d.rom"});
     CHECK_EQ(dump.code, 0);
-    CHECK(dump.out.get("image").get("possibly_cut_short").asBool());
-    CHECK(!dump.out.get("image").get("parsed").asBool());
+    CHECK_EQ(dump.out.get("image").get("possibly_cut_short").asBool(), fillBuffer);
+    CHECK(dump.out.get("image").get("parsed").asBool());
+    CHECK(!dump.out.get("image").get("chain").get("complete").asBool());
+    CHECK_EQ(dump.out.get("image").get("gpc_offset_range").get("max_mhz").asInt(), 1000);
+    CHECK(dump.out.get("image").get("integrity").get("consistent_so_far").asBool());
+    CHECK(!dump.out.get("image").get("integrity").get("valid").asBool());
 
     Run r = runO(m, h, {"override", "set", "--core-max-mhz", "2000"});
     CHECK_EQ(r.code, 4);
+    CHECK_EQ(errorKind(r), std::string("rom_required"));
     CHECK(r.out.get("error").get("message").asString().find("--rom") != std::string::npos);
 
     // A ROM file that is not the running image.
@@ -1339,21 +1355,116 @@ TEST(override_cut_short_image_needs_rom) {
 
     Bytes card(0x400, 0xFF);  // a flash dump with a prefix
     card.insert(card.end(), chain.begin(), chain.end());
+    card.resize(card.size() + 0x800, 0xFF);
     h->files["card.rom"] = card;
     Run ok = runO(m, h, {"override", "set", "--core-max-mhz", "2000", "--rom", "card.rom"});
     CHECK_EQ(ok.code, 0);
-    CHECK_EQ(ok.out.get("base_image").get("source").asString(), std::string("rom_file"));
+    CHECK(ok.out.get("base_image").get("source").asString().rfind("rom_file", 0) == 0);
+    CHECK_EQ(ok.out.get("base_image").get("rom_check").get("compared_with_running_bytes").asInt(),
+             static_cast<int64_t>(cut));
     CHECK(h->key(0)["vbios"].data.size() == chain.size());
 
-    // After the restart the driver returns the override cut short the same way.
+    // After the restart the driver returns the override cut the same way.
     restartWindows(*m, *h);
-    Bytes running(kVbiosReadBufferSize, 0xFF);
     const Bytes& stored = h->key(0)["vbios"].data;
-    std::copy(stored.begin(), stored.begin() + 0x3000, running.begin() + static_cast<std::ptrdiff_t>(at));
+    Bytes running = blob;
+    std::copy(stored.begin(), stored.begin() + static_cast<std::ptrdiff_t>(cut),
+              running.begin() + static_cast<std::ptrdiff_t>(at));
     m->vbiosImage = running;
     Run v = runO(m, h, {"override", "verify"});
     CHECK_EQ(v.code, 0);
     CHECK_EQ(v.out.get("state").asString(), std::string("active"));
+    // The card's own image under an otherwise matching NVML range is not the override.
+    std::copy(chain.begin(), chain.begin() + static_cast<std::ptrdiff_t>(cut),
+              m->vbiosImage.begin() + static_cast<std::ptrdiff_t>(at));
+    CHECK_EQ(runO(m, h, {"override", "verify"}).code, 5);
+}
+
+TEST(override_partial_readout_needs_rom) {
+    partialReadoutCase(0x5000, false);
+    partialReadoutCase(0x5000, true);
+}
+
+TEST(override_partial_readout_too_short_cannot_vouch_for_rom) {
+    // Ends before the clock table's object: the prefix does not identify the image.
+    auto m = mock();
+    auto h = host();
+    const Bytes chain = buildSyntheticVbios();
+    m->vbiosImage.assign(chain.begin(), chain.begin() + 0x4800);
+    h->files["card.rom"] = chain;
+    Run r = runO(m, h, {"override", "set", "--core-max-mhz", "2000", "--rom", "card.rom"});
+    CHECK_EQ(r.code, 4);
+    CHECK(!hostWrote(*h));
+    // Inside the signed-data image: not even a partial chain.
+    m->vbiosImage.assign(chain.begin(), chain.begin() + 0x3000);
+    CHECK_EQ(runO(m, h, {"override", "set", "--core-max-mhz", "2000", "--rom", "card.rom"}).code, 4);
+    CHECK(!hostWrote(*h));
+}
+
+TEST(vbios_partial_chain_parsing) {
+    const Bytes chain = buildSyntheticVbios();
+    Bytes part(chain.begin(), chain.begin() + 0x5000);
+    CHECK(throwsFormat([&] { findImageChain(part, 0x2B85); }));
+    ChainRange r = locateChain(part, 0x2B85);
+    CHECK(!r.complete);
+    CHECK_EQ(r.end, size_t(0x5000));
+    CHECK_EQ(r.declaredEnd, chain.size());
+    CHECK(throwsFormat([&] { parseGb20x(part); }));
+    VbiosLayout l = parseGb20x(part, true);
+    CHECK(l.partial);
+    CHECK_EQ(l.gpc().maxMhz, 1000);
+    CHECK_EQ(l.identifyingPrefix(), SyntheticVbiosOffsets::kObject3Data + SyntheticVbiosOffsets::kObject3Size);
+    IntegrityReport ir = checkIntegrity(part, l);
+    CHECK(ir.consistent());
+    CHECK(!ir.valid());
+    CHECK(ir.unavailableObjectIds.empty());
+    Bytes shorter(chain.begin(), chain.begin() + 0x4800);
+    VbiosLayout dummy;
+    CHECK(throwsFormat([&] { dummy = parseGb20x(shorter, true); }));  // clock table not present
+    CHECK(throwsFormat([&] { parseGb20x(chain, true); }));            // complete chains parse as complete
+    CHECK(locateChain(chain, 0x2B85).complete);
+}
+
+TEST(override_inspect_rom_is_read_only) {
+    auto m = mock();
+    auto h = host();
+    Bytes card(0x400, 0xFF);
+    const Bytes chain = buildSyntheticVbios();
+    card.insert(card.end(), chain.begin(), chain.end());
+    h->files["card.rom"] = card;
+    h->files["part.rom"] = Bytes(chain.begin(), chain.begin() + 0x5000);
+    int calls = 0;
+    Run r = runO(m, h, {"override", "inspect", "--rom", "card.rom", "--core-max-mhz", "2000"}, &calls);
+    CHECK_EQ(r.code, 0);
+    CHECK_EQ(calls, 0);
+    CHECK_EQ(r.out.get("backend").asString(), std::string("none"));
+    CHECK(r.out.get("image").get("chain").get("complete").asBool());
+    CHECK(r.out.get("image").get("integrity").get("valid").asBool());
+    CHECK_EQ(r.out.get("override_preview").get("gpc_offset_range").get("max_mhz").asInt(), 2000);
+    CHECK(r.out.get("override_preview").get("integrity").get("valid").asBool());
+    Run p = runO(m, h, {"override", "inspect", "--rom", "part.rom"});
+    CHECK_EQ(p.code, 0);
+    CHECK(!p.out.get("image").get("chain").get("complete").asBool());
+    CHECK_EQ(runO(m, h, {"override", "inspect", "--rom", "part.rom", "--core-max-mhz", "2000"}).code, 4);
+    CHECK_EQ(runO(m, h, {"override", "inspect"}).code, 2);
+    CHECK_EQ(runO(m, h, {"override", "inspect", "--rom", "card.rom", "--dry-run"}).code, 2);
+    CHECK(!hostWrote(*h));
+    CHECK(h->files.size() == 2);
+}
+
+// Optional: the read-out from the target (set NVTUNE_REAL_ROM to its path).
+TEST(vbios_target_readout_if_available) {
+    char* env = nullptr;
+    size_t envLen = 0;
+    if (_dupenv_s(&env, &envLen, "NVTUNE_REAL_ROM") != 0 || !env) return;
+    const std::string path(env);
+    std::free(env);
+    std::ifstream f(path, std::ios::binary);
+    CHECK(static_cast<bool>(f));
+    Bytes blob((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    Json j = analyzeVbios(blob, 0x2B85);
+    std::printf("         %s\n", j.dump().c_str());
+    CHECK(j.get("parsed").asBool());
 }
 
 TEST(override_command_line_errors) {

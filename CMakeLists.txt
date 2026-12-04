@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(nvtune VERSION 0.3.0 LANGUAGES CXX)
+project(nvtune VERSION 0.3.1 LANGUAGES CXX)
 
 if(NOT MSVC)
   message(FATAL_ERROR "nvtune is built with MSVC (Visual Studio 2022, x64). See README.md.")

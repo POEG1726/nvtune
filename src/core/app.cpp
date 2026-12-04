@@ -173,6 +173,7 @@ Json usageJson() {
              "nvtune reset-stock --power-percent P | --power-mw MW | --power-default",
              "nvtune apply FILE.json",
              "nvtune override dump [--out FILE]            # save the running VBIOS (NvAPI, read-only; default under %ProgramData%/nvtune/override/dumps) and report its GPC range",
+             "nvtune override inspect --rom FILE [--core-max-mhz N [--core-min-mhz M]]   # check a ROM dump (read-only; no driver, no registry)",
              "nvtune override status [--offline]           # registry values, running image, NVML range (read-only)",
              "nvtune override set --core-max-mhz N [--core-min-mhz M] [--rom FILE] [--dry-run]   # N <= 2000; applies after a Windows restart",
              "nvtune override verify                       # after the restart: checks NVML and the running image, removes the override on mismatch",
@@ -234,7 +235,7 @@ AppResult runApp(const std::vector<std::string>& argv, const BackendFactory& fac
             command += " " + a.positional[1];
         } else if (command == "override") {
             if (a.positional.size() < 2)
-                throw usageError("override needs a subcommand: dump | status | set | verify | remove");
+                throw usageError("override needs a subcommand: dump | inspect | status | set | verify | remove");
             command += " " + a.positional[1];
         }
         out.set("command", command);
@@ -274,13 +275,21 @@ AppResult runApp(const std::vector<std::string>& argv, const BackendFactory& fac
                 allowOnly(a, command, {"--offline", "--instance"});
                 if (req.dryRun) throw usageError("override status is read-only; --dry-run does not apply");
                 req.offline = a.flag("--offline");
-            } else if (req.action == "set") {
+            } else if (req.action == "set" || req.action == "inspect") {
                 allowOnly(a, command, {"--core-max-mhz", "--core-min-mhz", "--rom"});
-                if (!a.has("--core-max-mhz")) throw usageError("override set needs --core-max-mhz N");
-                const int64_t mx = parseInt(a.one("--core-max-mhz"), "--core-max-mhz");
-                if (mx < 0 || mx > kOverrideMaxCoreMhz)
-                    throw validationError("--core-max-mhz must be 0.." + std::to_string(kOverrideMaxCoreMhz));
-                req.coreMaxMhz = static_cast<int>(mx);
+                if (req.action == "inspect") {
+                    if (!a.has("--rom")) throw usageError("override inspect needs --rom FILE");
+                    if (req.dryRun) throw usageError("override inspect is read-only; --dry-run does not apply");
+                    req.offline = true;  // no driver, no registry
+                } else if (!a.has("--core-max-mhz")) {
+                    throw usageError("override set needs --core-max-mhz N");
+                }
+                if (a.has("--core-max-mhz")) {
+                    const int64_t mx = parseInt(a.one("--core-max-mhz"), "--core-max-mhz");
+                    if (mx < 0 || mx > kOverrideMaxCoreMhz)
+                        throw validationError("--core-max-mhz must be 0.." + std::to_string(kOverrideMaxCoreMhz));
+                    req.coreMaxMhz = static_cast<int>(mx);
+                }
                 if (a.has("--core-min-mhz")) {
                     const int64_t mn = parseInt(a.one("--core-min-mhz"), "--core-min-mhz");
                     if (mn < kOverrideMinCoreMhz || mn > 0)

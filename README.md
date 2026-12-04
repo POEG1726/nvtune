@@ -2,8 +2,9 @@
 
 一个小而可审计的 RTX 5090 调参命令行工具，用来替代闭源的 mVolt+ 完成 `gpuctl` 脚本需要的那部分写入：功耗墙、核心/显存全局偏移、核心锁频、**核心逐点 V/F 曲线偏移**，以及（0.3.0 起）**核心偏移范围的 VBIOS override**。每次写入都会读回校验，不一致就撤回；所有输出都是一行 JSON。
 
-- 版本 0.3.0。0.1.0 的只读命令（feedback_01）、0.2.0 的写入命令（feedback_02）和 0.2.1 的复查都已在目标机上空载跑通，结果见 interfaces.md §5 / §5a。0.3.0 新增的 `override` 命令只在模拟后端上测过。上机步骤见 [docs/target_validation.md](docs/target_validation.md)（override 见 §9）。
+- 版本 0.3.1。0.1.0 的只读命令（feedback_01）、0.2.0 的写入命令（feedback_02）和 0.2.1 的复查都已在目标机上空载跑通，结果见 interfaces.md §5 / §5a。`override` 命令里只有只读部分（0.3.0 的 `dump` / `status`）在目标机上跑过，写入部分只在模拟后端上测过。上机步骤见 [docs/target_validation.md](docs/target_validation.md)（override 见 §9）。
 - 0.3.0 的改动（request_03）：新增 `override dump / status / set / verify / remove`，把核心偏移范围（例如 +2000）写进驱动读取的 VBIOS override。机制、格式和设计见 [docs/override_mechanism.md](docs/override_mechanism.md)。其他命令的行为不变。
+- 0.3.1 的改动（override 9.1 的结果）：目标机上 NvAPI 返回的是驱动自己的那份拷贝，只有镜像链的前 458,240 / 875,520 字节，缺最后 5 个固件对象。0.3.1 能解析这种不完整的读出（报告 GPC 范围和已有部分的完整性），`set` 改为要求用 `--rom` 提供完整 ROM，并用读出的前缀加对象哈希核对这份文件；新增只读的 `override inspect --rom FILE`。
 - 0.2.0 的改动（根据 feedback_01）：叠加分析加 15 MHz 容差和 `global_is_per_point` 判定；新增按电压区段写曲线（自动抬高区段以上的点保持单调）；同一请求里不能既改全局核心偏移又改曲线；多步请求最后统一复查（`final_check`）。
 - 0.2.1 的改动（根据 feedback_02）：曲线写入后还要比较生效频率，驱动存下了但没生效的偏移（实测超过 +1000 MHz 的点）会被撤回，退出码 5；`curve get` 单独列出被截断的点；`status` 和叠加判定说明 NVML 全局读数只是“最近一次全局写入”，不跟随曲线。
 - 用到的每个驱动接口、私有函数 ID、结构体布局和出处，以及尚未确认的事项：[docs/interfaces.md](docs/interfaces.md)。
@@ -67,6 +68,7 @@ nvtune reset-stock --power-percent P | --power-mw MW | --power-default
 nvtune apply FILE.json
 
 nvtune override dump [--out FILE]             # 读出正在运行的 VBIOS（只读），报告 GPC 范围和完整性并存盘
+nvtune override inspect --rom FILE [--core-max-mhz N]   # 检查一份 ROM 文件并预览修改（只读，不加载驱动，不碰注册表）
 nvtune override status [--offline]            # 注册表里的 override、正在运行的镜像、NVML 范围（只读）
 nvtune override set --core-max-mhz N [--core-min-mhz M] [--rom FILE] [--dry-run]   # N ≤ 2000；重启 Windows 后生效
 nvtune override verify                        # 重启后核对；不对就自动撤回
@@ -111,13 +113,15 @@ NVML 报告的核心偏移范围（目标机上是 −1000..+1000 MHz）来自 V
 
 ```
 nvtune override dump                                   # 只读：看镜像能不能解析、GPC 范围、完整性
-nvtune override set --core-max-mhz 2000 --dry-run      # 只读：看会改哪些字节、写哪些值
-nvtune override set --core-max-mhz 2000                # 备份 + 写注册表；输出 restart_required
+nvtune override inspect --rom card.rom --core-max-mhz 2000   # 只读：检查 ROM 文件、预览修改
+nvtune override set --core-max-mhz 2000 --rom card.rom --dry-run   # 只读：和正在运行的镜像核对，看会改哪些字节、写哪些值
+nvtune override set --core-max-mhz 2000 --rom card.rom # 备份 + 写注册表；输出 restart_required
 # 重启 Windows（开着快速启动时要选“重启”，不能“关机再开”）
 nvtune override verify                                 # NVML 范围 = 目标且驱动在跑这份镜像 → active；否则自动删除，退出码 5
 nvtune override remove                                 # 撤回；再重启一次 Windows 生效
 ```
 
+- override 必须是完整的镜像链。NvAPI 读出完整时可以直接用它做底稿；读出不完整（目标机就是这样）时要用 `--rom` 提供这张卡的完整 ROM 导出（GPU-Z “Save BIOS” 或 `nvflash --save`）。nvtune 要求读出的前缀（至少覆盖签名数据镜像和时钟表所在的对象）和文件逐字节相同，文件本身要通过全部完整性检查：读出里的对象目录记录着每个对象的 SHA-384，所以文件里每个对象都和正在运行的卡绑定。
 - `set` 只在 10DE:2B85 / 子系统 176119DA / VBIOS 98.02.2E.00.B1 / 驱动 617.42 上执行，驱动键里已有 `vbios`、`romOverride*`、nvtune 标记或 `EnableGpuFirmware` 时拒绝。
 - 写入的只有 `vbios` 和 nvtune 自己的标记 `NvtuneVbiosOverride`；写前备份到 `%ProgramData%\nvtune\override\<时间>\`（含 `restore.reg`），写后逐字节读回。
 - 显卡起不来（Code 43）时：进安全模式运行 `nvtune override remove --offline`，或双击备份里的 `restore.reg`，或 `reg delete`（命令在 `set` 的输出里），然后重启。
@@ -217,9 +221,9 @@ src/win/nvapi_private.h NVAPI 函数 ID 和私有结构体（每项都注明出�
 src/win/real_backend.cpp 真实后端
 src/win/override_host_win.cpp  SetupAPI + 驱动键注册表 + 备份文件
 src/main.cpp            入口：UTF-16 参数转 UTF-8，输出一行 JSON
-tests/test_main.cpp     单元测试（66 项）
+tests/test_main.cpp     单元测试（70 项）
 ```
 
 ## 单元测试覆盖
 
-全部用模拟后端，不碰显卡：范围校验（功耗、全局偏移、显存刻度、锁频、点偏移、点选择）、单调性（拒绝、放行、整体平移）、区段写入（自动抬高、关闭抬高、超范围、无点、重叠、抬高超限）、叠加判定（容差、`global_is_per_point`、截断点单独列出、NVML 读数过时）、曲线写入后的生效频率校验（存下但不生效时撤回）、全局核心偏移与曲线同请求被拒、多步请求的最后复查、读回不一致时撤回（曲线、功耗、锁频、多步 apply 按逆序全部恢复、写入失败、撤回本身失败）、dry-run 不写（所有写命令）、无管理员权限时拒绝写、多卡与非 5090 的处理、reset-stock、apply 文件的严格解析、命令行错误。override：SHA 标准向量；合成 GB20x 镜像的解析、完整性（篡改检测）、GPC 修改（只改声明过的字节、可逆）、未知布局拒绝；`dump`；`set` 的各种拒绝（已有 override、GSP 模式、设备不符、无权限、范围、NVML 与镜像不符、镜像不完整、找不到适配器）都不写注册表；dry-run；写失败和读回不一致时撤回；备份失败不写；重启前后的 `verify`（未重启不动、生效、NVML 不对或镜像不对时撤回、撤回失败退出码 6）；`remove`（离线不加载驱动、按实例选择、拒删别人的值、清理残留标记、幂等）；NvAPI 读出被截断时要求 `--rom` 并做前缀比对。
+全部用模拟后端，不碰显卡：范围校验（功耗、全局偏移、显存刻度、锁频、点偏移、点选择）、单调性（拒绝、放行、整体平移）、区段写入（自动抬高、关闭抬高、超范围、无点、重叠、抬高超限）、叠加判定（容差、`global_is_per_point`、截断点单独列出、NVML 读数过时）、曲线写入后的生效频率校验（存下但不生效时撤回）、全局核心偏移与曲线同请求被拒、多步请求的最后复查、读回不一致时撤回（曲线、功耗、锁频、多步 apply 按逆序全部恢复、写入失败、撤回本身失败）、dry-run 不写（所有写命令）、无管理员权限时拒绝写、多卡与非 5090 的处理、reset-stock、apply 文件的严格解析、命令行错误。override：SHA 标准向量；合成 GB20x 镜像的解析、完整性（篡改检测）、GPC 修改（只改声明过的字节、可逆）、未知布局拒绝；`dump`；`set` 的各种拒绝（已有 override、GSP 模式、设备不符、无权限、范围、NVML 与镜像不符、镜像不完整、找不到适配器）都不写注册表；dry-run；写失败和读回不一致时撤回；备份失败不写；重启前后的 `verify`（未重启不动、生效、NVML 不对或镜像不对时撤回、撤回失败退出码 6）；`remove`（离线不加载驱动、按实例选择、拒删别人的值、清理残留标记、幂等）；NvAPI 读出不完整（在最后一个镜像中间结束，或填满缓冲区）时能解析、`set` 要求 `--rom` 并做前缀比对，前缀太短时拒绝；`inspect` 只读。设置环境变量 `NVTUNE_REAL_ROM` 指向一份读出文件时，还会解析这份真实读出（目标机 9.1 的读出可以解析：GPC −1000..1000，已有部分完整性一致）。

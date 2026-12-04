@@ -316,7 +316,9 @@ mVolt+ --status
 
 ## 9. 0.3.0 VBIOS override（request_03）
 
-程序文件名是 `nvtune-0.3.0.exe`，和扫描用的 `nvtune.exe`（0.2.1）分开放。下文用 `$nv3 = "C:\path\to\nvtune-0.3.0.exe"`。机制和设计见 [override_mechanism.md](override_mechanism.md)。
+程序文件名是 `nvtune-0.3.1.exe`（0.3.0 的 9.1 已跑过，见下），和扫描用的 `nvtune.exe`（0.2.1）分开放。下文用 `$nv3 = "C:\path\to\nvtune-0.3.1.exe"`。
+
+**0.3.0 的 9.1 结果（2026-12-04）**：读出 458,240 字节，`parsed=false`（“the image at 0x37400 has an invalid length”）。原因是 NvAPI 返回的是驱动保留的那部分镜像，只到最后一个镜像（NPDS）的中间。0.3.1 能解析这种读出；但 override 必须是完整的镜像链，所以 `set` 需要 `--rom` 提供完整 ROM。详见 override_mechanism.md §4a。机制和设计见 [override_mechanism.md](override_mechanism.md)。
 
 对扫描的影响：9.1、9.2 是只读的，随时可以跑（`dump` 只调用一次 NvAPI 读镜像，不写显卡）。9.3 只写注册表，**重启前对显卡没有任何影响**。9.4 需要重启 Windows，会打断扫描，重启前请先和用户确认。
 
@@ -340,14 +342,37 @@ mVolt+ --status
 
 `parsed` 为 false、`integrity.valid` 为 false、或 GPC 范围与 NVML 不一致时**到此为止**，把 JSON 发给我。`set` 在这些情况下也会拒绝（退出码 4），不会写任何东西。
 
+### 9.1a 0.3.1 复查读出（只读）
+
+```powershell
+& $nv3 override dump
+& $nv3 override set --core-max-mhz 2000 --dry-run    # 预期退出码 4，kind = rom_required
+```
+
+`dump` 预期：`image.parsed = true`，`image.chain.complete = false`，`declared_size = 875520`，`gpc_offset_range` −1000..1000，`integrity.consistent_so_far = true`，`objects_not_in_readout = [54,135,136,158,84]`。
+
+### 9.1b 取得完整 ROM（需要用户决定）
+
+目标机上没有能导出完整 ROM 的工具。可选的办法（都只读显卡，但都要在目标机上新装或下载东西，所以要先问用户）：
+- GPU-Z 的 “Save BIOS”（或 `nvflash --save card.rom`）；
+- 或者从 TechPowerUp VBIOS 库下载同一块卡（子系统 176119DA）、同一版本 98.02.2E.00.B1 的 ROM。nvtune 会用正在运行的读出逐字节核对前 458,240 字节，并用读出里的对象哈希核对其余对象，不是这张卡的镜像会被拒绝。
+
+拿到文件后先只读检查：
+
+```powershell
+& $nv3 override inspect --rom card.rom --core-max-mhz 2000
+```
+
+预期：`image.chain.complete = true`，`image.integrity.valid = true`，`gpc_offset_range` −1000..1000，`override_preview.gpc_offset_range` −1000..2000，`override_preview.integrity.valid = true`。
+
 ### 9.2 只读：dry-run
 
 ```powershell
-& $nv3 override set --core-max-mhz 2000 --dry-run
+& $nv3 override set --core-max-mhz 2000 --rom card.rom --dry-run
 ```
 
 预期退出码 0，`dry_run: true`，并且：
-- `base_image.source = "nvapi"`（如果报错要求 `--rom`，说明镜像被截断，先停下告诉我）；
+- `base_image.source` 以 `rom_file` 开头；`base_image.rom_check.compared_with_running_bytes = 458240`，`objects_beyond_that_checked_by_sha384 = 5`，`bytes_beyond_that_outside_objects` 约 440；
 - `base_image.gpc_offset_range` = −1000..1000，`override_image.gpc_offset_range` = −1000..2000；
 - `override_image.changed_bytes` 约 100（2 字节范围 + 48 字节对象哈希 + 48 字节目录摘要 + 2 个校验和字节）；
 - `override_image.repairs` 有一条 `object_sha384`、一条 `directory_sha384`、两条 `additive_checksum`；
@@ -358,7 +383,7 @@ mVolt+ --status
 ### 9.3 写注册表（不影响正在运行的显卡）
 
 ```powershell
-& $nv3 override set --core-max-mhz 2000
+& $nv3 override set --core-max-mhz 2000 --rom card.rom
 & $nv3 override status                   # state = pending_restart，restarted_since_write = false
 & $nv3 override verify                   # 退出码 0，state = pending_restart，不删除任何东西
 reg query "HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0000" /v NvtuneVbiosOverride
@@ -422,7 +447,8 @@ Get-ChildItem "$env:ProgramData\nvtune\override" -Recurse | Select-Object FullNa
 
 | # | 项目 | 结果 | 备注 |
 |---|---|---|---|
-| 1 | `dump`：size / possibly_cut_short / parsed / GPC 范围 / integrity | | |
+| 1 | `dump`：size / chain.complete / parsed / GPC 范围 / integrity | 0.3.0：458240，parsed=false（读出不完整） | 0.3.1 复查 |
+| 1b | ROM 来源和 `inspect` 结果 | | |
 | 2 | `status`：state / driver_key / boot_id | | |
 | 3 | `set --dry-run`：changed_bytes / repairs / integrity | | |
 | 4 | `set`：退出码 / backup_dir | | |

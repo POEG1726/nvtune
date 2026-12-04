@@ -55,14 +55,27 @@ struct VbiosLayout {
     std::vector<DirObject> objects;
     size_t clockTable = 0;
     std::vector<ClockRangeRow> clockRanges;
+    // Partial read-out: the buffer ends inside the last (NPDS) image. The
+    // driver's copy returned by NvAPI can be like this (5090 / 617.42: the
+    // last ~400 KB of firmware objects are not in it).
+    bool partial = false;
+    size_t available = 0;  // bytes present (== ext.end when complete)
     const ClockRangeRow& gpc() const;
+    // Bytes a partial read-out must hold to identify an image: everything up
+    // to the end of the signed-data image and of the clock table's object.
+    size_t identifyingPrefix() const;
 };
 
 struct IntegrityReport {
     std::vector<uint32_t> badObjectIds;
+    std::vector<uint32_t> unavailableObjectIds;  // partial read-out: not (fully) present
     bool directoryDigestOk = false;
     bool imageChecksumsOk = false;  // every PCI image and both data regions sum to 0
-    bool valid() const { return badObjectIds.empty() && directoryDigestOk && imageChecksumsOk; }
+    bool partial = false;           // ext checksum and unavailable objects not checked
+    // What is present is consistent.
+    bool consistent() const { return badObjectIds.empty() && directoryDigestOk && imageChecksumsOk; }
+    // Complete and consistent: the only state nvtune edits or stores.
+    bool valid() const { return consistent() && !partial; }
     Json toJson() const;
 };
 
@@ -76,9 +89,19 @@ std::pair<size_t, size_t> findImageChain(const Bytes& blob, uint16_t device = 0)
 // a read-out that may be cut short before the end of the chain.
 size_t findLegacyImage(const Bytes& blob, uint16_t device = 0);
 
+// Like findImageChain, but also accepts a read-out that ends inside the last
+// image of the chain: end is then blob.size() and complete is false.
+struct ChainRange {
+    size_t start = 0, end = 0, declaredEnd = 0;
+    bool complete = false;
+};
+ChainRange locateChain(const Bytes& blob, uint16_t device = 0);
+
 // Parses a GB20x chain (legacy image at offset 0). Throws VbiosFormatError
 // for anything that is not exactly the reviewed layout.
-VbiosLayout parseGb20x(const Bytes& chain);
+// partial: accept a chain that ends inside its last (NPDS) image; the
+// result has partial = true and is for reporting and comparison only.
+VbiosLayout parseGb20x(const Bytes& chain, bool partial = false);
 
 IntegrityReport checkIntegrity(const Bytes& chain, const VbiosLayout& layout);
 

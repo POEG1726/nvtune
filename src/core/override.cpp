@@ -245,9 +245,9 @@ bool restartedSince(IOverrideHost& host, const Marker& m) {
 
 struct Running {
     Bytes blob;
-    std::optional<Bytes> chain;       // complete chain
-    std::optional<size_t> legacyStart;
-    bool cutShort = false;            // blob fills the read buffer and the chain runs past it
+    std::optional<Bytes> chain;   // complete chain
+    std::optional<Bytes> prefix;  // partial: from the legacy image to the end of the read-out
+    size_t declaredSize = 0;      // chain length the image headers declare
     std::string error;
 };
 
@@ -255,31 +255,35 @@ Running readRunning(IGpuBackend& b, uint16_t device) {
     Running r;
     r.blob = b.readVbiosImage();
     try {
-        auto range = findImageChain(r.blob, device);
-        r.legacyStart = range.first;
-        r.chain = Bytes(r.blob.begin() + static_cast<std::ptrdiff_t>(range.first),
-                        r.blob.begin() + static_cast<std::ptrdiff_t>(range.second));
+        const ChainRange range = locateChain(r.blob, device);
+        Bytes part(r.blob.begin() + static_cast<std::ptrdiff_t>(range.start),
+                   r.blob.begin() + static_cast<std::ptrdiff_t>(range.end));
+        r.declaredSize = range.declaredEnd - range.start;
+        if (range.complete) r.chain = std::move(part);
+        else r.prefix = std::move(part);
     } catch (const VbiosFormatError& e) {
         r.error = e.what();
-        if (r.blob.size() == kVbiosReadBufferSize) {
-            try {
-                r.legacyStart = findLegacyImage(r.blob, device);
-                r.cutShort = true;
-            } catch (const VbiosFormatError&) {
-            }
-        }
     }
     return r;
 }
 
+// The running image is `image`: the whole chain when NvAPI returned it whole;
+// otherwise the read-out must be a prefix of `image` that covers at least the
+// signed-data image and the clock table's object. That prefix holds the
+// object directory, whose digest and per-object SHA-384 hashes bind every
+// other object of `image`, so a complete `image` that passes its integrity
+// checks and starts with this prefix is the running image.
 bool runningMatches(const Running& r, const Bytes& image) {
     if (r.chain) return *r.chain == image;
-    if (r.cutShort && r.legacyStart) {
-        const size_t n = r.blob.size() - *r.legacyStart;
-        return n <= image.size() && std::equal(r.blob.begin() + static_cast<std::ptrdiff_t>(*r.legacyStart),
-                                               r.blob.end(), image.begin());
+    if (!r.prefix) return false;
+    size_t need = 0;
+    try {
+        need = parseGb20x(image).identifyingPrefix();
+    } catch (const VbiosFormatError&) {
+        return false;
     }
-    return false;
+    const Bytes& p = *r.prefix;
+    return p.size() >= need && p.size() < image.size() && std::equal(p.begin(), p.end(), image.begin());
 }
 
 Json runningJson(const Running& r) {
@@ -287,19 +291,21 @@ Json runningJson(const Running& r) {
     j.set("size", static_cast<unsigned long long>(r.blob.size()));
     j.set("sha256", shaHex(r.blob));
     j.set("possibly_cut_short", r.blob.size() == kVbiosReadBufferSize);
-    if (r.chain) {
-        j.set("chain_size", static_cast<unsigned long long>(r.chain->size()));
-        j.set("chain_sha256", shaHex(*r.chain));
-        try {
-            VbiosLayout l = parseGb20x(*r.chain);
-            j.set("gpc_offset_range", gpcJson(l.gpc().minMhz, l.gpc().maxMhz));
-            j.set("integrity", checkIntegrity(*r.chain, l).toJson());
-        } catch (const VbiosFormatError& e) {
-            j.set("parse_error", e.what());
-        }
-    } else {
+    const Bytes* data = r.chain ? &*r.chain : (r.prefix ? &*r.prefix : nullptr);
+    if (!data) {
         j.set("chain_error", r.error);
-        j.set("cut_short", r.cutShort);
+        return j;
+    }
+    j.set("chain_complete", r.chain.has_value());
+    j.set("chain_size", static_cast<unsigned long long>(data->size()));
+    j.set("chain_declared_size", static_cast<unsigned long long>(r.declaredSize));
+    j.set("chain_sha256", shaHex(*data));
+    try {
+        VbiosLayout l = parseGb20x(*data, !r.chain);
+        j.set("gpc_offset_range", gpcJson(l.gpc().minMhz, l.gpc().maxMhz));
+        j.set("integrity", checkIntegrity(*data, l).toJson());
+    } catch (const VbiosFormatError& e) {
+        j.set("parse_error", e.what());
     }
     return j;
 }
@@ -390,6 +396,42 @@ Json doDump(const OverrideRequest& req, IGpuBackend& b, const DeviceInfo* dev, I
     }
     j.set("saved_to", path);
     j.set("note", "read only: NvAPI_GPU_GetVbiosImage returns the image the driver is running");
+    return j;
+}
+
+// Read-only: a ROM file, no driver and no registry. With --core-max-mhz it
+// also builds the override image in memory and reports it.
+Json doInspect(const OverrideRequest& req, IOverrideHost& host) {
+    Bytes file;
+    try {
+        file = host.readFile(*req.romPath, kMaxRomFile);
+    } catch (const std::exception& e) {
+        throw usageError("cannot read --rom '" + *req.romPath + "': " + e.what());
+    }
+    Json j = Json::object();
+    j.set("rom", *req.romPath);
+    j.set("image", analyzeVbios(file, deviceId16(nullptr)));
+    if (req.coreMaxMhz) {
+        Bytes chain;
+        try {
+            auto range = findImageChain(file, deviceId16(nullptr));
+            chain.assign(file.begin() + static_cast<std::ptrdiff_t>(range.first),
+                         file.begin() + static_cast<std::ptrdiff_t>(range.second));
+            const VbiosLayout l = parseGb20x(chain);
+            GpcPatchResult p = patchGpcRange(chain, req.coreMinMhz ? *req.coreMinMhz : l.gpc().minMhz, *req.coreMaxMhz);
+            Json pj = Json::object();
+            pj.set("size", static_cast<unsigned long long>(p.image.size()));
+            pj.set("sha256", shaHex(p.image));
+            pj.set("gpc_offset_range", gpcJson(p.newMinMhz, p.newMaxMhz));
+            pj.set("changed_bytes", static_cast<unsigned long long>(p.changedOffsets.size()));
+            pj.set("repairs", p.repairs);
+            pj.set("integrity", checkIntegrity(p.image, parseGb20x(p.image)).toJson());
+            j.set("override_preview", pj);
+        } catch (const VbiosFormatError& e) {
+            throw formatError(e, "override preview");
+        }
+    }
+    j.set("note", "read only: nothing was written");
     return j;
 }
 
@@ -489,16 +531,35 @@ Json doSet(const OverrideRequest& req, IGpuBackend& b, const DeviceInfo& dev, IO
         } catch (const VbiosFormatError& e) {
             throw formatError(e, "--rom file");
         }
-        if (!runningMatches(r, base))
-            throw validationError("the --rom image is not the image the driver is running (compared " +
-                                  std::string(r.chain ? "the whole chain" : "the bytes NvAPI returned") + ")");
-        baseSource = "rom_file";
+        if (!runningMatches(r, base)) {
+            Json d = Json::object();
+            d.set("running_image", runningJson(r));
+            d.set("rom_chain_size", static_cast<unsigned long long>(base.size()));
+            d.set("rom_chain_sha256", shaHex(base));
+            throw validationError(
+                "the --rom image is not the image the driver is running (compared " +
+                    std::string(r.chain ? "the whole chain"
+                                        : "the bytes NvAPI returned, which must cover the signed data and the clock "
+                                          "table") +
+                    ")",
+                d);
+        }
+        baseSource = r.chain ? "rom_file (equal to the running image)"
+                             : "rom_file (running read-out is a prefix of it)";
     } else {
         if (!r.chain) {
-            if (r.cutShort)
-                throw validationError("the running image fills the whole 1,024,000-byte NvAPI buffer and its chain "
-                                      "runs past it; pass --rom FILE with this card's ROM (nvflash --save / GPU-Z)");
-            throw NvtuneError(ExitCode::Validation, "vbios_format", "running image: " + r.error);
+            Json d = Json::object();
+            d.set("running_image", runningJson(r));
+            if (r.prefix)
+                throw NvtuneError(
+                    ExitCode::Validation, "rom_required",
+                    "NvAPI returns the driver's copy of the VBIOS, which holds only " +
+                        std::to_string(r.prefix->size()) + " of the " + std::to_string(r.declaredSize) +
+                        " bytes of the image chain; the override must be the whole chain: pass --rom FILE with a "
+                        "full dump of this card's ROM (for example GPU-Z 'Save BIOS' or nvflash --save); nvtune "
+                        "checks it against the running read-out and its own hashes",
+                    d);
+            throw NvtuneError(ExitCode::Validation, "vbios_format", "running image: " + r.error, d);
         }
         base = *r.chain;
         baseSource = "nvapi";
@@ -517,6 +578,26 @@ Json doSet(const OverrideRequest& req, IGpuBackend& b, const DeviceInfo& dev, IO
         throw NvtuneError(ExitCode::Validation, "vbios_format", "the base image fails its own integrity checks", d);
     }
     const int baseMin = layout.gpc().minMhz, baseMax = layout.gpc().maxMhz;
+    // How a --rom file was tied to the running image.
+    Json romCheck;
+    if (req.romPath) {
+        romCheck = Json::object();
+        const size_t prefix = r.chain ? base.size() : r.prefix->size();
+        romCheck.set("compared_with_running_bytes", static_cast<unsigned long long>(prefix));
+        size_t objectsBeyond = 0;
+        std::vector<bool> covered(base.size(), false);
+        for (const auto& o : layout.objects) {
+            if (o.data + o.size > prefix) ++objectsBeyond;
+            for (size_t i = o.data; i < o.data + o.size; ++i) covered[i] = true;
+        }
+        size_t loose = 0;
+        for (size_t i = prefix; i < base.size(); ++i)
+            if (!covered[i]) ++loose;
+        romCheck.set("objects_beyond_that_checked_by_sha384", static_cast<unsigned long long>(objectsBeyond));
+        romCheck.set("bytes_beyond_that_outside_objects", static_cast<unsigned long long>(loose));
+        romCheck.set("note", "the compared bytes hold the object directory whose SHA-384 hashes every object of the "
+                             "file must match; only bytes outside objects (padding, checksum) are not tied to it");
+    }
     const OffsetInfo nvml = b.getClockOffset(ClockDomain::Core, 0);
     if (nvml.minMhz != baseMin || nvml.maxMhz != baseMax) {
         Json d = Json::object();
@@ -561,6 +642,7 @@ Json doSet(const OverrideRequest& req, IGpuBackend& b, const DeviceInfo& dev, IO
     bj.set("size", static_cast<unsigned long long>(base.size()));
     bj.set("sha256", m.baseSha256);
     bj.set("gpc_offset_range", gpcJson(baseMin, baseMax));
+    if (!romCheck.isNull()) bj.set("rom_check", romCheck);
     j.set("base_image", bj);
     Json nj = Json::object();
     nj.set("size", static_cast<unsigned long long>(patch.image.size()));
@@ -813,7 +895,8 @@ Json runOverride(const OverrideRequest& req, IGpuBackend* backend, const DeviceI
     Json j = Json::object();
     j.set("host", host.name());
     Json body;
-    if (req.action == "dump") body = doDump(req, *backend, dev, host);
+    if (req.action == "inspect") body = doInspect(req, host);
+    else if (req.action == "dump") body = doDump(req, *backend, dev, host);
     else if (req.action == "status") body = doStatus(req, backend, dev, host);
     else if (req.action == "set") body = doSet(req, *backend, *dev, host);
     else if (req.action == "verify") body = doVerify(req, *backend, *dev, host);
