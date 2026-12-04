@@ -219,14 +219,15 @@ struct ClientLockTableV1 { uint32_t version, flags, count; ClientLockEntry entri
 | `setClockOffset` | `nvmlDeviceSetClockOffsets`（图形或显存，指定 P-state） |
 | `setLockedClocks` / `resetLockedClocks` | `nvmlDeviceSetGpuLockedClocks` / `nvmlDeviceResetGpuLockedClocks` |
 | `setCurveOffsets` | NVAPI `0x0733E009`（ClkVfPointsSetControl） |
+| `writeFabricBlock` | NVAPI `0xD14B69CF`（ClkDomainsSetControl），0.4.0 起；只写 ClkDomains 块，真实后端拒绝写 PropRels 块 |
 
-可以用下面的命令自查，结果应当只有上表这几处（NVML 的 3 个 setter、1 个 reset，NVAPI 的 1 个 SetControl）：
+可以用下面的命令自查，结果应当只有上表这几处（NVML 的 3 个 setter、1 个 reset，NVAPI 的 2 个 SetControl；fabric 的 ID 定义在 `src/core/fabric.h`，其中 PropRels 的 `ID_PropRelsSetControl` 在 0.4.0 里没有调用处）：
 
 ```powershell
 Select-String -Path src\win\*.cpp -Pattern '"nvml[A-Za-z]*(Set|Reset)[A-Za-z]*"|ID_[A-Za-z]*Set[A-Za-z]*'
 ```
 
-电压边界、OCP、风扇、VBIOS、XBAR/SYS/Video 时钟、显存锁频、电压锁（`0x39442CFB`）、注册表都没有写入路径。上面这些调用都只改驱动的运行时状态，不写固件或注册表（曲线控制是否在重启后保留，见“未确认”第 5 条）。
+电压边界、OCP、风扇、Video 时钟、显存锁频、电压锁（`0x39442CFB`）都没有写入路径。VBIOS override 只写注册表（override_mechanism.md）。XBAR / SYS 时钟只改 ClkDomains 块里那两个频率字段（§7），同一块里的电压字段 0.4.0 不写。上面这些调用都只改驱动的运行时状态，不写固件或注册表（曲线控制是否在重启后保留，见“未确认”第 5 条）。
 
 ## 5. 目标机实测已确认（feedback_01，2026-12-04）
 
@@ -284,3 +285,46 @@ Select-String -Path src\win\*.cpp -Pattern '"nvml[A-Za-z]*(Set|Reset)[A-Za-z]*"|
 7. **曲线写入时机。** Green Curve 记录过 Blackwell 上一次驱动崩溃（`gpu-backend.md`，2026-09-13 条目），当时在 3D 负载下写曲线，曲线读数是 3637 MHz，而 GPU 实际跑在 2925 MHz。之后他们改成先锁上限、再写曲线。nvtune 的执行顺序也是“先设新的锁频上限 → 写曲线 → 写全局偏移 → 最后释放锁”，但仍建议**只在空载时写曲线**。
 8. **原厂基准会漂移。** LACT 的注释说 base 曲线随负载、温度变化，只适合展示和校验。所以单调性检查和区段写入的“抬高”计算用的都是写入当时的快照。目标机上低压段（450 mV 起的约 50 个点）的 base 都是 180 MHz，是被夹在下限的平台。
 9. ~~显存偏移的 2 倍关系。~~ 已确认，见 §5a 第 3 条。
+
+## 7. Fabric：XBAR / SYS 时钟、电压需求、MSVDD 时钟比例（0.4.0，request_04）
+
+代码：[src/core/fabric.h](../src/core/fabric.h)（常量和出处）、[src/core/fabric.cpp](../src/core/fabric.cpp)（布局检查、写入步骤），真实调用在 [src/win/real_backend.cpp](../src/win/real_backend.cpp)。mVolt+ 只作功能参照（它的文档说明了每项的含义），没有反编译。
+
+### 7.1 出处
+
+| 项目 | 许可 | 版本 | 用到的事实 |
+|---|---|---|---|
+| [aufkrawall/green-curve](https://github.com/aufkrawall/green-curve) `docs/gpu_backend.md` “XBAR/SYS ClkDomains”一节、`source/gpu_backend_xbar.h` | MIT | 文档为 `32271cc` 时的版本，头文件为 main | ID、V2 版本字、项的起点 / 步长、标记 `0x0F`、频率字段 `+0x114`（kHz）；第 1 项 = XBAR、第 3 项 = SYS、第 4 项 = Video，是在 RTX 5070 / 610.88 上用差分写入加 `CLK_MEASURE` 确认的；写入要求管理员权限（否则 −137）；写入方式是“读整块，只改自己的字段，整块写回，读回核对” |
+| [SHANAjam/rtx5090-xbar-control](https://github.com/SHANAjam/rtx5090-xbar-control) | MIT | `3db3a51b` | 同样的 ID 和几何（RTX 5090，572–610 驱动）；PropRels 的三个 ID 和版本字；`CLK_MEASURE` 请求格式（版本字 `0x0001000C`，`+4` 域位，`+8` kHz；GPC `0x1`、XBAR `0x2`、SYS `0x4`）；原厂比例 `0xE660` |
+| [ilya-zlobintsev/LACT](https://github.com/ilya-zlobintsev/LACT) issue #1147 / #1159、PR #1158（已关闭） | MIT | — | 同样的结构在 Linux RM 里的样子：每个域有频率偏移，另有按电压轨排列的电压偏移数组（轨 0 = NVVDD，轨 1 = MSVDD）；PropRels 比例是 U16.16，原厂 `0xE660` = 0.8999，GPC→XBAR 关系要从 GET_INFO 里按“类型 3、源 0、目标 1、双向”找，不能假定是第 0 个；实测 0.8999→1.2 时 XBAR 2237→2411 MHz |
+| mVolt+ 用户指南（[b00nz/mVolt](https://github.com/b00nz/mVolt) 的文档） | 闭源，只读文档 | v0.50.13 | 每项的含义：`--xbar-offset` / `--sys-offset` 是域的全局时钟偏移；`--core/--xbar/--sys-vdemand` 是“域的电压需求”，正值要更高电压、负值要更低；`--msvdd-clock-ratio` 是 fabric 时钟需求相对核心的比例，不直接改电压 |
+| nvtune 自己的 VBIOS 解析 | — | — | 目标机 ROM 的时钟表行序是 GPC 0、XBAR 1、DRAM 2、SYS 3、VID 4，与 ClkDomains 的项号一致；XBAR / SYS 的范围是 −1000..+1000 MHz |
+
+### 7.2 ClkDomains 控制块（读 `0xF58938F5`，写 `0xD14B69CF`）
+
+| 位置 | 内容 |
+|---|---|
+| `+0x00` | 版本字 `0x000261A4`（版本 2，0x61A4 字节）。响应里不是这个值就拒绝 |
+| `+0x08` | 域掩码，请求时写 `0xFF` |
+| `+0x124 + i × 0x304` | 第 i 项。开头的 u32 在 Blackwell 上是 `0x0F`；nvtune 要求第 0、1、3 项都是 |
+| 项内 `+0x114` | s32，该域的时钟偏移，kHz。**XBAR = 第 1 项，SYS = 第 3 项**（0.4.0 写这两个字段） |
+| 项内 `+0x118`、`+0x11C` | s32，µV。电压字段，含义**未确认**：Green Curve 写第 0 项的 `+0x118` 被驱动接受，写第 1 项的 `+0x11C` 被拒（状态 −1）；rtx5090-xbar-control 把第 1 项的 `+0x11C` 当作 XBAR 的 MSVDD 偏移；LACT 在 RM 结构里按“轨 0 / 轨 1”排列。哪个字段对应 mVolt+ 的 core / xbar / sys vdemand，要在目标机上标定（target_validation.md §10.2） |
+
+请求缓冲区清零、大小 0x20000（比声明的大，和两个参考实现一样）。读不需要管理员，写需要。
+
+### 7.3 PropRels（GET_INFO `0xE826E4F0`，读 `0xCBFF71D0`，写 `0xEF3D20EA`）
+
+- GET_INFO 版本字 `0x00015798`；控制块版本字 `0x0001075C`，掩码在 `+0x04`，请求 `0xFF`。
+- 比例是 U16.16，原厂 `0xE660`（0.89990234375；mVolt+ 显示 0.8999）。
+- 控制块里比例字段的位置**未确认**：rtx5090-xbar-control 用“项起点 0x64、步长 0x108、项内 +4”，同时又靠搜索 `0xE660` 来定位；LACT 的 RM 布局是另一套。0.4.0 只报告两块里等于 `0xE660` 的位置（`fabric status` 的 `prop_rels.*.stock_ratio_offsets`），不写。真实后端对 PropRels 块的写入直接拒绝。
+
+### 7.4 `CLK_MEASURE`（`0x527FC458`，只读）
+
+12 字节：`{版本字 0x0001000C, 域位, kHz}`。nvtune 读 GPC（`0x1`）、XBAR（`0x2`）、SYS（`0x4`）的实际频率，放在 `fabric status` 和写入的读回里，只作参考。两份资料对“哪一位是 XBAR”有一处说法不同（LACT #1147 的 RM 命令号里 XBAR 是域 2），Windows NvAPI 这边两份 Windows 实现一致，按 `0x2` = XBAR。目标机上以 §10 的实测为准。
+
+### 7.5 未确认（0.4.0）
+
+1. 617.42 是否接受这些版本字（参考实现验证到 610.88；Green Curve 的只读探测在 Blackwell 上成功）。§10.1 的只读命令会直接回答。
+2. vdemand 的字段、MSVDD 比例的字段：§10.2 用 mVolt+ 作对照标定，一次改一项，比较前后的原始块。
+3. 写入 ClkDomains 块时，GPC 那一项的频率字段原样写回，驱动会不会把它当作一次全局核心偏移，改写曲线。nvtune 写入后核对曲线的点偏移，变了就撤回（单元测试覆盖），但真实行为要在目标机上看。
+4. XBAR 偏移对实际频率的作用：空载时 XBAR 可能不动，要在负载下看 `measured.xbar_khz`。

@@ -14,7 +14,9 @@
 #include <string>
 #include <vector>
 
+#include "../core/app.h"
 #include "../core/errors.h"
+#include "../core/fabric.h"
 #include "nvapi_private.h"
 #include "nvml_min.h"
 
@@ -347,6 +349,73 @@ public:
         }
         control->version = nvapi::makeVersion<nvapi::VfPointsControlV1>(1);
         nvapiCheck(callGpu(nvapi::ID_ClkVfPointsSetControl, control.get()), "ClkVfPointsSetControl");
+    }
+
+    // ---- fabric clocks (ClkDomains / PropRels, see core/fabric.h) -----------------
+    // Request words only; core/fabric.cpp checks the returned layout. The
+    // buffers are zeroed and much larger than the declared size, as in [GC]
+    // (0x13000) and [XBC] (0x20000).
+    static constexpr size_t kFabricCapacity = 0x20000;
+
+    std::vector<uint8_t> readFabricBlock(FabricBlock b) override {
+        requireNvapiGpu();
+        uint32_t id = 0, word = 0, mask = 0;
+        size_t maskOffset = 0;
+        const char* what = "";
+        switch (b) {
+            case FabricBlock::ClkDomainsControl:
+                id = fabric::ID_ClkDomainsGetControl;
+                word = fabric::kClkDomainsVersionWord;
+                maskOffset = fabric::kClkDomainsMaskOffset;
+                mask = fabric::kClkDomainsMask;
+                what = "ClkDomainsGetControl";
+                break;
+            case FabricBlock::PropRelsInfo:
+                id = fabric::ID_PropRelsGetInfo;
+                word = fabric::kPropRelsInfoVersionWord;
+                what = "PropRelsGetInfo";
+                break;
+            case FabricBlock::PropRelsControl:
+                id = fabric::ID_PropRelsGetControl;
+                word = fabric::kPropRelsControlVersionWord;
+                maskOffset = fabric::kPropRelsControlMaskOffset;
+                mask = fabric::kPropRelsMask;
+                what = "PropRelsGetControl";
+                break;
+        }
+        std::vector<uint8_t> buf(kFabricCapacity, 0);
+        std::memcpy(buf.data(), &word, 4);
+        if (maskOffset) std::memcpy(buf.data() + maskOffset, &mask, 4);
+        nvapiCheck(callGpu(id, buf.data()), what);
+        buf.resize(fabric::blockSize(word));
+        return buf;
+    }
+
+    void writeFabricBlock(FabricBlock b, const std::vector<uint8_t>& block) override {
+        requireNvapiGpu();
+        // 0.4.0 writes the ClkDomains block only; the PropRels ratio field is
+        // not confirmed yet, and the info block is read-only by nature.
+        if (b != FabricBlock::ClkDomainsControl)
+            throw driverError("nvtune " + std::string(kToolVersion) + " does not write the PropRels blocks");
+        if (block.size() != fabric::blockSize(fabric::kClkDomainsVersionWord))
+            throw driverError("ClkDomains block to write has the wrong size");
+        std::vector<uint8_t> buf(kFabricCapacity, 0);
+        std::memcpy(buf.data(), block.data(), block.size());
+        nvapiCheck(callGpu(fabric::ID_ClkDomainsSetControl, buf.data()), "ClkDomainsSetControl");
+    }
+
+    uint32_t measureClockKhz(uint32_t domainBit) override {
+        requireNvapiGpu();
+        struct Measure {
+            uint32_t version;  // 0x0001000C: version 1, 12 bytes
+            uint32_t domain;   // one-hot domain bit
+            uint32_t khz;      // out
+            uint32_t spare[13];
+        } m{};
+        m.version = fabric::kClkMeasureVersionWord;
+        m.domain = domainBit;
+        nvapiCheck(callGpu(fabric::ID_ClkMeasureFreq, &m), "ClkDomainsMeasureFreq");
+        return m.khz;
     }
 
     // ---- telemetry -------------------------------------------------------------

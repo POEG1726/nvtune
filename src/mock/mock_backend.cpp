@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include "../core/errors.h"
+#include "../core/fabric.h"
 #include "synthetic_vbios.h"
 
 namespace nvtune {
@@ -42,6 +43,59 @@ MockBackend::MockBackend() {
     }
 
     vbiosImage = buildSyntheticVbios();
+
+    using namespace fabric;
+    clkDomains.assign(blockSize(kClkDomainsVersionWord), 0);
+    writeS32(clkDomains, 0, static_cast<int32_t>(kClkDomainsVersionWord));
+    writeS32(clkDomains, kClkDomainsMaskOffset, static_cast<int32_t>(kClkDomainsMask));
+    for (int i = 0; i < kEntryCount; ++i) writeS32(clkDomains, entryOffset(i, 0), static_cast<int32_t>(kEntryMarker));
+    // Layouts below are only what nvtune reads in 0.4.0 (version word, stock
+    // ratio somewhere in each block); the offsets are arbitrary.
+    propRelsInfo.assign(blockSize(kPropRelsInfoVersionWord), 0);
+    writeS32(propRelsInfo, 0, static_cast<int32_t>(kPropRelsInfoVersionWord));
+    writeS32(propRelsInfo, 0x8F0, static_cast<int32_t>(kRatioStockRaw));
+    propRelsControl.assign(blockSize(kPropRelsControlVersionWord), 0);
+    writeS32(propRelsControl, 0, static_cast<int32_t>(kPropRelsControlVersionWord));
+    writeS32(propRelsControl, kPropRelsControlMaskOffset, static_cast<int32_t>(kPropRelsMask));
+    writeS32(propRelsControl, 0x68, static_cast<int32_t>(kRatioStockRaw));
+}
+
+std::vector<uint8_t> MockBackend::readFabricBlock(FabricBlock b) {
+    if (failReadFabric) throw driverError("mock: injected fabric read failure");
+    switch (b) {
+        case FabricBlock::ClkDomainsControl: return clkDomains;
+        case FabricBlock::PropRelsInfo: return propRelsInfo;
+        case FabricBlock::PropRelsControl: return propRelsControl;
+    }
+    throw driverError("mock: unknown fabric block");
+}
+
+void MockBackend::writeFabricBlock(FabricBlock b, const std::vector<uint8_t>& block) {
+    using namespace fabric;
+    countWrite(b == FabricBlock::ClkDomainsControl ? "fabric clk_domains" : "fabric prop_rels");
+    if (failSetFabric) throw driverError("mock: injected fabric write failure");
+    if (b != FabricBlock::ClkDomainsControl) throw driverError("mock: only ClkDomains writes are modelled");
+    if (block.size() != clkDomains.size() || readS32(block, 0) != static_cast<int32_t>(kClkDomainsVersionWord))
+        throw driverError("mock: NVAPI_INCOMPATIBLE_STRUCT_VERSION");
+    std::vector<uint8_t> next = block;
+    const size_t xo = entryOffset(kEntryXbar, kFreqField);
+    if (xbarClampMaxKhz && readS32(next, xo) > *xbarClampMaxKhz) writeS32(next, xo, *xbarClampMaxKhz);
+    if (fabricWriteTouchesOtherDword) writeS32(next, 0x40, readS32(next, 0x40) + 1);
+    if (fabricWriteMovesCurve)
+        for (auto& p : points)
+            if (p.editable) p.offsetKhz += 1000;
+    clkDomains = next;
+}
+
+uint32_t MockBackend::measureClockKhz(uint32_t bit) {
+    using namespace fabric;
+    if (failReadFabric) throw driverError("mock: injected measure failure");
+    if (bit == kMeasureGpc) return 210000;
+    if (bit == kMeasureXbar)
+        return static_cast<uint32_t>(measureXbarBaseKhz + readS32(clkDomains, entryOffset(kEntryXbar, kFreqField)));
+    if (bit == kMeasureSys)
+        return static_cast<uint32_t>(measureSysBaseKhz + readS32(clkDomains, entryOffset(kEntrySys, kFreqField)));
+    throw driverError("mock: NVAPI_INVALID_ARGUMENT (measure domain)");
 }
 
 std::vector<uint8_t> MockBackend::readVbiosImage() {

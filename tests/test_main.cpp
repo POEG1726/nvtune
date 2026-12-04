@@ -12,6 +12,7 @@
 
 #include "../src/core/app.h"
 #include "../src/core/core.h"
+#include "../src/core/fabric.h"
 #include "../src/core/json.h"
 #include "../src/core/hash.h"
 #include "../src/core/vbios.h"
@@ -1497,6 +1498,243 @@ TEST(command_line_errors) {
     CHECK_EQ(run(m, {"curve", "set", "--point", "850000"}).code, 2);
     CHECK_EQ(run(m, {"reset-stock"}).code, 2);
     CHECK_EQ(run(m, {}).code, 0);  // usage
+    CHECK_EQ(m->writeCount, 0);
+}
+
+// ---- fabric clocks (XBAR / SYS) --------------------------------------------------------------
+
+static int32_t fabricKhz(MockBackend& m, int entry) {
+    return readS32(m.clkDomains, fabric::entryOffset(entry, fabric::kFreqField));
+}
+
+static bool problemContaining(const Run& r, const std::string& needle) {
+    const Json* d = r.out.get("error").find("detail");
+    if (!d || !d->find("problems")) return false;
+    for (const auto& p : d->get("problems").items())
+        if (p.asString().find(needle) != std::string::npos) return true;
+    return false;
+}
+
+TEST(fabric_status_reports_pinned_layout) {
+    auto m = mock();
+    writeS32(m->clkDomains, fabric::entryOffset(fabric::kEntryXbar, fabric::kFreqField), 150000);
+    Run r = run(m, {"fabric", "status"});
+    CHECK_EQ(r.code, 0);
+    const Json& clk = r.out.get("clk_domains");
+    CHECK_EQ(clk.get("layout").asString(), std::string("v2 (pinned)"));
+    CHECK_EQ(clk.get("xbar").get("offset_khz").asInt(), 150000);
+    CHECK_EQ(clk.get("xbar").get("range").get("max_mhz").asInt(), 500);  // synthetic VBIOS row 1
+    CHECK_EQ(clk.get("entries").size(), 8u);
+    CHECK_EQ(r.out.get("voltage_demand").get("status").asString(), std::string("layout_unconfirmed"));
+    CHECK_EQ(r.out.get("prop_rels").get("control").get("stock_ratio_offsets").at(0).asString(),
+             std::string("0x00000068"));
+    CHECK_EQ(r.out.get("measured").get("xbar_khz").asInt(), 1950000);
+    // 'status' carries the same section.
+    Run st = run(m, {"status"});
+    CHECK_EQ(st.out.get("fabric").get("clk_domains").get("xbar").get("offset_khz").asInt(), 150000);
+    CHECK_EQ(m->writeCount, 0);
+}
+
+TEST(fabric_set_xbar_sys_applied_and_verified) {
+    auto m = mock();
+    Run r = run(m, {"fabric", "set", "--xbar-mhz", "200", "--sys-mhz", "-150"});
+    CHECK_EQ(r.code, 0);
+    CHECK_EQ(fabricKhz(*m, fabric::kEntryXbar), 200000);
+    CHECK_EQ(fabricKhz(*m, fabric::kEntrySys), -150000);
+    CHECK_EQ(m->writeCount, 1);
+    const Json& st = r.out.get("steps").at(0);
+    CHECK_EQ(st.get("name").asString(), std::string("fabric_clocks"));
+    CHECK_EQ(st.get("readback").get("measured").get("xbar_khz").asInt(), 2000000);
+    // Every other dword is as before.
+    auto fresh = MockBackend();
+    for (size_t off = 0; off + 4 <= m->clkDomains.size(); off += 4) {
+        if (off == fabric::entryOffset(fabric::kEntryXbar, fabric::kFreqField) ||
+            off == fabric::entryOffset(fabric::kEntrySys, fabric::kFreqField))
+            continue;
+        CHECK_EQ(readS32(m->clkDomains, off), readS32(fresh.clkDomains, off));
+    }
+}
+
+TEST(fabric_dry_run_and_permission) {
+    auto m = mock();
+    Run d = run(m, {"--dry-run", "fabric", "set", "--xbar-mhz", "100"});
+    CHECK_EQ(d.code, 0);
+    CHECK_EQ(d.out.get("steps").at(0).get("status").asString(), std::string("planned"));
+    CHECK_EQ(m->writeCount, 0);
+    m->elevated = false;
+    CHECK_EQ(run(m, {"fabric", "set", "--xbar-mhz", "100"}).code, 3);
+    CHECK_EQ(m->writeCount, 0);
+}
+
+TEST(fabric_offset_out_of_range_rejected) {
+    auto m = mock();
+    Run r = run(m, {"fabric", "set", "--xbar-mhz", "600"});
+    CHECK_EQ(r.code, 4);
+    CHECK(problemContaining(r, "outside the allowed range -500..500"));
+    CHECK_EQ(m->writeCount, 0);
+    CHECK_EQ(fabricKhz(*m, fabric::kEntryXbar), 0);
+}
+
+TEST(fabric_range_falls_back_when_vbios_unreadable) {
+    auto m = mock();
+    m->failReadVbios = true;
+    Run r = run(m, {"fabric", "set", "--sys-mhz", "800"});
+    CHECK_EQ(r.code, 0);
+    CHECK(hasWarningContaining(r, "stock table"));
+    CHECK_EQ(fabricKhz(*m, fabric::kEntrySys), 800000);
+    CHECK_EQ(run(m, {"fabric", "set", "--sys-mhz", "1001"}).code, 4);
+}
+
+TEST(fabric_unknown_layout_refused) {
+    auto m = mock();
+    writeS32(m->clkDomains, 0, 0x00016000);  // another version word
+    Run r = run(m, {"fabric", "set", "--xbar-mhz", "100"});
+    CHECK_EQ(r.code, 4);
+    CHECK(problemContaining(r, "version word"));
+    auto m2 = mock();
+    writeS32(m2->clkDomains, fabric::entryOffset(fabric::kEntrySys, 0), 4);  // legacy typed record
+    Run r2 = run(m2, {"fabric", "set", "--xbar-mhz", "100"});
+    CHECK_EQ(r2.code, 4);
+    CHECK(problemContaining(r2, "marker"));
+    CHECK_EQ(m->writeCount + m2->writeCount, 0);
+    // status still reports the block.
+    CHECK(run(m, {"fabric", "status"}).out.get("clk_domains").has("layout_error"));
+}
+
+TEST(fabric_readback_mismatch_rolls_back) {
+    auto m = mock();
+    m->xbarClampMaxKhz = 100000;
+    Run r = run(m, {"fabric", "set", "--xbar-mhz", "200", "--sys-mhz", "50"});
+    CHECK_EQ(r.code, 5);
+    CHECK_EQ(fabricKhz(*m, fabric::kEntryXbar), 0);
+    CHECK_EQ(fabricKhz(*m, fabric::kEntrySys), 0);
+    CHECK(r.out.get("error").get("detail").get("rollback").get("ok").asBool());
+}
+
+TEST(fabric_side_effect_on_other_dword_rolls_back) {
+    auto m = mock();
+    m->fabricWriteTouchesOtherDword = true;
+    Run r = run(m, {"fabric", "set", "--xbar-mhz", "100"});
+    CHECK_EQ(r.code, 5);
+    CHECK(r.out.get("error").get("message").asString().find("other dword") != std::string::npos);
+    CHECK_EQ(fabricKhz(*m, fabric::kEntryXbar), 0);
+}
+
+TEST(fabric_write_that_moves_curve_rolls_back) {
+    auto m = mock();
+    m->fabricWriteMovesCurve = true;
+    Run r = run(m, {"fabric", "set", "--xbar-mhz", "100"});
+    CHECK_EQ(r.code, 5);
+    CHECK(r.out.get("error").get("message").asString().find("curve") != std::string::npos);
+    CHECK_EQ(fabricKhz(*m, fabric::kEntryXbar), 0);
+}
+
+TEST(fabric_write_failure_leaves_block) {
+    auto m = mock();
+    m->failSetFabric = true;
+    Run r = run(m, {"fabric", "set", "--xbar-mhz", "100"});
+    CHECK_EQ(r.code, 7);
+    CHECK_EQ(fabricKhz(*m, fabric::kEntryXbar), 0);
+}
+
+TEST(fabric_vdemand_and_ratio_checked_then_refused) {
+    auto m = mock();
+    Run up = run(m, {"fabric", "set", "--core-vdemand-mv", "10"});
+    CHECK_EQ(up.code, 4);
+    CHECK(problemContaining(up, "only lowering"));
+    Run low = run(m, {"fabric", "set", "--xbar-vdemand-mv", "-301"});
+    CHECK_EQ(low.code, 4);
+    Run pending = run(m, {"fabric", "set", "--sys-vdemand-mv", "-20", "--xbar-mhz", "100"});
+    CHECK_EQ(pending.code, 4);
+    CHECK(problemContaining(pending, "not written by this version"));
+    Run ratio = run(m, {"fabric", "set", "--msvdd-clock-ratio", "1.4"});
+    CHECK_EQ(ratio.code, 4);
+    CHECK(problemContaining(ratio, "outside 0.5..1.3"));
+    Run ratioOk = run(m, {"fabric", "set", "--msvdd-clock-ratio", "0.85"});
+    CHECK_EQ(ratioOk.code, 4);
+    CHECK(problemContaining(ratioOk, "PropRels"));
+    CHECK_EQ(m->writeCount, 0);
+}
+
+TEST(apply_with_fabric_section) {
+    auto m = mock();
+    std::string path = writeTemp("fabric", R"({"nvtune_apply": 1, "offsets": {"mem_mhz": 1000},
+        "fabric": {"xbar_mhz": 250, "sys_mhz": 100}})");
+    Run r = run(m, {"apply", path});
+    CHECK_EQ(r.code, 0);
+    const Json& steps = r.out.get("steps");
+    CHECK_EQ(steps.size(), 2u);
+    CHECK_EQ(steps.at(1).get("name").asString(), std::string("fabric_clocks"));
+    CHECK_EQ(r.out.get("final_check").size(), 2u);
+    CHECK_EQ(fabricKhz(*m, fabric::kEntryXbar), 250000);
+    // A failing later step rolls the fabric write back too (lock release is last).
+    auto m2 = mock();
+    m2->lockMax = 2500;
+    m2->failSetLock = true;
+    std::string p2 = writeTemp("fabric2", R"({"nvtune_apply": 1, "lock": "release", "fabric": {"xbar_mhz": 250}})");
+    Run r2 = run(m2, {"apply", p2});
+    CHECK_EQ(r2.code, 7);
+    CHECK_EQ(fabricKhz(*m2, fabric::kEntryXbar), 0);
+    // Unknown key in the fabric section.
+    std::string p3 = writeTemp("fabric3", R"({"nvtune_apply": 1, "fabric": {"video_mhz": 10}})");
+    CHECK_EQ(run(m, {"apply", p3}).code, 2);
+}
+
+TEST(reset_stock_resets_fabric_offsets) {
+    auto m = mock();
+    writeS32(m->clkDomains, fabric::entryOffset(fabric::kEntryXbar, fabric::kFreqField), 150000);
+    writeS32(m->clkDomains, fabric::entryOffset(fabric::kEntrySys, fabric::kFreqField), -30000);
+    writeS32(m->clkDomains, fabric::entryOffset(fabric::kEntryXbar, fabric::kVoltField1), -20000);
+    Run r = run(m, {"reset-stock", "--power-default"});
+    CHECK_EQ(r.code, 0);
+    CHECK_EQ(fabricKhz(*m, fabric::kEntryXbar), 0);
+    CHECK_EQ(fabricKhz(*m, fabric::kEntrySys), 0);
+    CHECK(r.out.get("reset_notes").at(0).asString().find("not reset by this version") != std::string::npos);
+    // Already at 0: no fabric step.
+    auto m2 = mock();
+    Run r2 = run(m2, {"reset-stock", "--power-default"});
+    CHECK_EQ(r2.code, 0);
+    for (const auto& s : r2.out.get("steps").items()) CHECK(s.get("name").asString() != "fabric_clocks");
+}
+
+TEST(reset_stock_skips_unreadable_fabric) {
+    auto m = mock();
+    m->failReadFabric = true;
+    off(*m, 0, 0) = 100;
+    Run r = run(m, {"reset-stock", "--power-default"});
+    CHECK_EQ(r.code, 0);
+    CHECK(r.out.get("reset_notes").at(0).asString().find("fabric clocks not reset") != std::string::npos);
+    CHECK_EQ(off(*m, 0, 0), 0);
+}
+
+TEST(fabric_dump_saves_blocks_read_only) {
+    auto m = mock();
+    auto h = host();
+    Run r = runO(m, h, {"fabric", "dump", "--out", "C:\\dumps\\f1"});
+    CHECK_EQ(r.code, 0);
+    CHECK_EQ(h->files.size(), 3u);
+    const Json& clk = r.out.get("blocks").get("clk_domains_control");
+    CHECK_EQ(clk.get("version_word").asString(), std::string("0x000261A4"));
+    CHECK(clk.get("nonzero_dword_count").asInt() >= 9);
+    CHECK_EQ(r.out.get("blocks").get("prop_rels_control").get("stock_ratio_offsets").at(0).asString(),
+             std::string("0x00000068"));
+    CHECK_EQ(m->writeCount, 0);
+    // Default folder: under the backup root.
+    auto h2 = host();
+    Run d = runO(m, h2, {"fabric", "dump"});
+    CHECK_EQ(d.code, 0);
+    CHECK(d.out.get("saved_to").asString().find("fabric-dumps") != std::string::npos);
+    CHECK_EQ(runO(m, h2, {"--dry-run", "fabric", "dump"}).code, 2);
+}
+
+TEST(fabric_usage_errors) {
+    auto m = mock();
+    CHECK_EQ(run(m, {"fabric"}).code, 2);
+    CHECK_EQ(run(m, {"fabric", "bogus"}).code, 2);
+    CHECK_EQ(run(m, {"fabric", "set"}).code, 2);
+    CHECK_EQ(run(m, {"fabric", "set", "--xbar-mhz", "x"}).code, 2);
+    CHECK_EQ(run(m, {"fabric", "status", "--xbar-mhz", "1"}).code, 2);
+    CHECK_EQ(run(m, {"--dry-run", "fabric", "status"}).code, 2);
     CHECK_EQ(m->writeCount, 0);
 }
 

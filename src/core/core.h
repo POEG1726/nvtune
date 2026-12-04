@@ -10,6 +10,7 @@
 
 #include "backend.h"
 #include "errors.h"
+#include "fabric.h"
 #include "json.h"
 
 namespace nvtune {
@@ -59,10 +60,13 @@ struct Plan {
     bool curveResetOthers = false;  // every editable point not listed goes to 0
     bool allowNonMonotonic = false;
 
+    // XBAR / SYS clock offsets, voltage demand, MSVDD clock ratio.
+    FabricRequest fabric;
+
     bool hasCurve() const { return !curveEdits.empty() || !curveRanges.empty() || curveResetOthers; }
     bool empty() const {
         return !powerPercent && !powerMw && !powerDefault && offsets.empty() && lock == LockAction::None &&
-               !hasCurve();
+               !hasCurve() && !fabric.any();
     }
 };
 

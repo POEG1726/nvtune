@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(nvtune VERSION 0.3.1 LANGUAGES CXX)
+project(nvtune VERSION 0.4.0 LANGUAGES CXX)
 
 if(NOT MSVC)
   message(FATAL_ERROR "nvtune is built with MSVC (Visual Studio 2022, x64). See README.md.")
@@ -31,6 +31,7 @@ add_library(nvtune_core STATIC
   src/core/hash.cpp
   src/core/vbios.cpp
   src/core/override.cpp
+  src/core/fabric.cpp
   src/mock/mock_backend.cpp
   src/mock/mock_override_host.cpp
   src/mock/synthetic_vbios.cpp

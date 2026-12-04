@@ -10,6 +10,7 @@
 
 #include "core.h"
 #include "errors.h"
+#include "fabric.h"
 #include "json.h"
 #include "override.h"
 
@@ -22,6 +23,7 @@ const std::set<std::string> kValueOptions = {
     "--pstate", "--percent", "--mw", "--power-percent", "--power-mw",
     "--from-uv", "--to-uv", "--offset-khz",
     "--core-max-mhz", "--core-min-mhz", "--rom", "--out", "--instance",
+    "--xbar-mhz", "--sys-mhz", "--core-vdemand-mv", "--xbar-vdemand-mv", "--sys-vdemand-mv", "--msvdd-clock-ratio",
 };
 const std::set<std::string> kFlagOptions = {
     "--dry-run", "--mock", "--allow-unsupported-device", "--allow-nonmonotonic",
@@ -172,6 +174,9 @@ Json usageJson() {
              "nvtune power --percent P | --mw MW | --default",
              "nvtune reset-stock --power-percent P | --power-mw MW | --power-default",
              "nvtune apply FILE.json",
+             "nvtune fabric status                         # XBAR/SYS offsets, voltage fields, ratio, measured clocks (read-only)",
+             "nvtune fabric dump [--out DIR]               # save the raw ClkDomains/PropRels blocks (read-only)",
+             "nvtune fabric set [--xbar-mhz N] [--sys-mhz N] [--dry-run]   # also parsed, not yet written: --core-vdemand-mv/--xbar-vdemand-mv/--sys-vdemand-mv (-300..0), --msvdd-clock-ratio (0.5..1.3)",
              "nvtune override dump [--out FILE]            # save the running VBIOS (NvAPI, read-only; default under %ProgramData%/nvtune/override/dumps) and report its GPC range",
              "nvtune override inspect --rom FILE [--core-max-mhz N [--core-min-mhz M]]   # check a ROM dump (read-only; no driver, no registry)",
              "nvtune override status [--offline]           # registry values, running image, NVML range (read-only)",
@@ -237,6 +242,9 @@ AppResult runApp(const std::vector<std::string>& argv, const BackendFactory& fac
             if (a.positional.size() < 2)
                 throw usageError("override needs a subcommand: dump | inspect | status | set | verify | remove");
             command += " " + a.positional[1];
+        } else if (command == "fabric") {
+            if (a.positional.size() < 2) throw usageError("fabric needs a subcommand: status | dump | set");
+            command += " " + a.positional[1];
         }
         out.set("command", command);
 
@@ -247,7 +255,8 @@ AppResult runApp(const std::vector<std::string>& argv, const BackendFactory& fac
 
         const bool isOverride = command.rfind("override ", 0) == 0;
         size_t expectedPositional =
-            (command.rfind("curve ", 0) == 0 || isOverride) ? 2 : (command == "apply" ? 2 : 1);
+            (command.rfind("curve ", 0) == 0 || command.rfind("fabric ", 0) == 0 || isOverride) ? 2
+                                                                                               : (command == "apply" ? 2 : 1);
         if (a.positional.size() != expectedPositional)
             throw usageError(command == "apply" ? "apply needs exactly one FILE.json argument"
                                                 : "unexpected arguments for '" + command + "'");
@@ -330,9 +339,31 @@ AppResult runApp(const std::vector<std::string>& argv, const BackendFactory& fac
         Plan plan;
         bool isWrite = true;
         std::string applyPath;
-        if (command == "list" || command == "status" || command == "curve get") {
+        if (command == "list" || command == "status" || command == "curve get" || command == "fabric status") {
             allowOnly(a, command, {});
+            if (opt.dryRun && command == "fabric status")
+                throw usageError("fabric status is read-only; --dry-run does not apply");
             isWrite = false;
+        } else if (command == "fabric dump") {
+            allowOnly(a, command, {"--out"});
+            if (opt.dryRun) throw usageError("fabric dump is read-only; --dry-run does not apply");
+            isWrite = false;
+        } else if (command == "fabric set") {
+            allowOnly(a, command,
+                      {"--xbar-mhz", "--sys-mhz", "--core-vdemand-mv", "--xbar-vdemand-mv", "--sys-vdemand-mv",
+                       "--msvdd-clock-ratio"});
+            auto opt32 = [&](const char* o) -> std::optional<int> {
+                if (!a.has(o)) return std::nullopt;
+                return toI32(parseInt(a.one(o), o), o);
+            };
+            plan.fabric.xbarMhz = opt32("--xbar-mhz");
+            plan.fabric.sysMhz = opt32("--sys-mhz");
+            plan.fabric.coreVdemandMv = opt32("--core-vdemand-mv");
+            plan.fabric.xbarVdemandMv = opt32("--xbar-vdemand-mv");
+            plan.fabric.sysVdemandMv = opt32("--sys-vdemand-mv");
+            if (a.has("--msvdd-clock-ratio"))
+                plan.fabric.ratio = parseNumber(a.one("--msvdd-clock-ratio"), "--msvdd-clock-ratio");
+            if (!plan.fabric.any()) throw usageError("fabric set needs at least one setting");
         } else if (command == "curve set") {
             allowOnly(a, command,
                       {"--point", "--index", "--allow-nonmonotonic", "--from-uv", "--to-uv", "--offset-khz",
@@ -428,6 +459,8 @@ AppResult runApp(const std::vector<std::string>& argv, const BackendFactory& fac
             }
             plan = parseApplyFile(doc);
             out.set("apply_file", applyPath);
+        } else if (command.rfind("fabric ", 0) == 0) {
+            throw usageError("unknown fabric subcommand '" + a.positional[1] + "'");
         } else {
             throw usageError("unknown command '" + command + "'");
         }
@@ -445,8 +478,19 @@ AppResult runApp(const std::vector<std::string>& argv, const BackendFactory& fac
         DeviceInfo dev = selectGpu(*backend, opt);
         out.set("device", briefDevice(dev));
 
+        if (command == "fabric dump") {
+            std::shared_ptr<IOverrideHost> host = hostFactory(a.flag("--mock"));
+            std::optional<std::string> outDir;
+            if (a.has("--out")) outDir = a.one("--out");
+            Json body = fabricDump(*backend, *host, outDir);
+            for (const auto& kv : body.members()) out.set(kv.first, kv.second);
+            return {0, out.dump()};
+        }
+
         if (!isWrite) {
-            Json body = command == "status" ? buildStatus(*backend, dev, opt) : buildCurveReport(*backend, opt);
+            Json body = command == "status"          ? buildStatus(*backend, dev, opt)
+                        : command == "fabric status" ? buildFabricStatus(*backend)
+                                                     : buildCurveReport(*backend, opt);
             for (const auto& kv : body.members()) out.set(kv.first, kv.second);
             return {0, out.dump()};
         }
@@ -463,6 +507,13 @@ AppResult runApp(const std::vector<std::string>& argv, const BackendFactory& fac
                         // P-state without offset support: nothing to reset there.
                     }
                 }
+            }
+            std::vector<std::string> notes;
+            plan.fabric = fabricStockRequest(*backend, notes);
+            if (!notes.empty()) {
+                Json nj = Json::array();
+                for (auto& n : notes) nj.push(n);
+                out.set("reset_notes", nj);
             }
         }
 

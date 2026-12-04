@@ -4,8 +4,9 @@
 // interface, so it is tested without touching a GPU.
 //
 // Every write method here is a single, narrow, runtime-only driver call. There
-// is intentionally no method for voltage limits, fans, XBAR/SYS clocks or
-// anything persisted to firmware. The VBIOS is only read here; the registry
+// is intentionally no method for voltage limits, OCP, fans or anything
+// persisted to firmware. XBAR/SYS clocks go through the raw fabric block
+// methods below; core/fabric.cpp decides which fields of a block may change. The VBIOS is only read here; the registry
 // override lives in override_host.h, not in this interface.
 #pragma once
 
@@ -100,6 +101,12 @@ struct Telemetry {
     std::map<std::string, std::string> errors;  // field -> why it could not be read
 };
 
+enum class FabricBlock {
+    ClkDomainsControl,  // XBAR / SYS clock offsets and per-domain voltage fields
+    PropRelsInfo,       // clock propagation relationships (read only)
+    PropRelsControl,    // propagation ratios
+};
+
 class IGpuBackend {
 public:
     virtual ~IGpuBackend() = default;
@@ -142,6 +149,17 @@ public:
     // card's own image. At most kVbiosReadBufferSize bytes; an image of exactly
     // that size may have been cut short.
     virtual std::vector<uint8_t> readVbiosImage() = 0;
+
+    // Fabric clock domains (NVAPI private ClkDomains* / PropRels*), raw
+    // blocks. The backend only fills the request words (version word, mask)
+    // and makes the call; core/fabric.cpp checks the returned layout and
+    // decodes it. Writes take a block previously returned by the matching
+    // read with only the owned fields changed.
+    virtual std::vector<uint8_t> readFabricBlock(FabricBlock b) = 0;
+    virtual void writeFabricBlock(FabricBlock b, const std::vector<uint8_t>& block) = 0;  // control blocks only
+    // Physical clock of one domain (CLK_MEASURE, read-only): domainBit is the
+    // one-hot mask, GPC 0x1, XBAR 0x2, SYS 0x4.
+    virtual uint32_t measureClockKhz(uint32_t domainBit) = 0;
 };
 
 constexpr size_t kVbiosReadBufferSize = 0xFA000;  // the only size the driver accepts

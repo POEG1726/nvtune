@@ -1,8 +1,9 @@
 # nvtune
 
-一个小而可审计的 RTX 5090 调参命令行工具，用来替代闭源的 mVolt+ 完成 `gpuctl` 脚本需要的那部分写入：功耗墙、核心/显存全局偏移、核心锁频、**核心逐点 V/F 曲线偏移**，以及（0.3.0 起）**核心偏移范围的 VBIOS override**。每次写入都会读回校验，不一致就撤回；所有输出都是一行 JSON。
+一个小而可审计的 RTX 5090 调参命令行工具，用来替代闭源的 mVolt+ 完成 `gpuctl` 脚本需要的那部分写入：功耗墙、核心/显存全局偏移、核心锁频、**核心逐点 V/F 曲线偏移**，（0.3.0 起）**核心偏移范围的 VBIOS override**，以及（0.4.0 起）**XBAR / SYS 时钟偏移**。每次写入都会读回校验，不一致就撤回；所有输出都是一行 JSON。
 
-- 版本 0.3.1。0.1.0 的只读命令（feedback_01）、0.2.0 的写入命令（feedback_02）和 0.2.1 的复查都已在目标机上空载跑通，结果见 interfaces.md §5 / §5a。`override` 命令里只有只读部分（0.3.0 的 `dump` / `status`）在目标机上跑过，写入部分只在模拟后端上测过。上机步骤见 [docs/target_validation.md](docs/target_validation.md)（override 见 §9）。
+- 版本 0.4.0。0.1.0 的只读命令（feedback_01）、0.2.0 的写入命令（feedback_02）和 0.2.1 的复查都已在目标机上空载跑通，结果见 interfaces.md §5 / §5a。0.3.1 的 override 已在目标机上生效（核心偏移范围 −1000..+2000，override_mechanism.md §4b）。0.4.0 的 `fabric` 命令只在模拟后端上测过。上机步骤见 [docs/target_validation.md](docs/target_validation.md)（override 见 §9，fabric 见 §10）。
+- 0.4.0 的改动（request_04）：新增 `fabric status / dump / set`，`apply` 增加 `fabric` 一节，`reset-stock` 把 XBAR / SYS 偏移归零，`status` 增加 `fabric` 一节。**这一版只写 XBAR / SYS 时钟偏移。** vdemand（core / xbar / sys）和 MSVDD 时钟比例会解析、按范围校验，然后拒绝（退出码 4），因为它们在驱动结构里对应哪个字段还没在目标机上确认（参考资料互相矛盾，见 interfaces.md §7）。确认办法是 target_validation.md §10.2 的标定。
 - 0.3.0 的改动（request_03）：新增 `override dump / status / set / verify / remove`，把核心偏移范围（例如 +2000）写进驱动读取的 VBIOS override。机制、格式和设计见 [docs/override_mechanism.md](docs/override_mechanism.md)。其他命令的行为不变。
 - 0.3.1 的改动（override 9.1 的结果）：目标机上 NvAPI 返回的是驱动自己的那份拷贝，只有镜像链的前 458,240 / 875,520 字节，缺最后 5 个固件对象。0.3.1 能解析这种不完整的读出（报告 GPC 范围和已有部分的完整性），`set` 改为要求用 `--rom` 提供完整 ROM，并用读出的前缀加对象哈希核对这份文件；新增只读的 `override inspect --rom FILE`。
 - 0.2.0 的改动（根据 feedback_01）：叠加分析加 15 MHz 容差和 `global_is_per_point` 判定；新增按电压区段写曲线（自动抬高区段以上的点保持单调）；同一请求里不能既改全局核心偏移又改曲线；多步请求最后统一复查（`final_check`）。
@@ -73,6 +74,12 @@ nvtune override status [--offline]            # 注册表里的 override、正�
 nvtune override set --core-max-mhz N [--core-min-mhz M] [--rom FILE] [--dry-run]   # N ≤ 2000；重启 Windows 后生效
 nvtune override verify                        # 重启后核对；不对就自动撤回
 nvtune override remove [--offline] [--instance ID] [--dry-run]   # --offline 不需要 NVIDIA 驱动
+
+nvtune fabric status                          # XBAR/SYS 偏移和范围、各域的电压字段、比例、实测 GPC/XBAR/SYS 频率（只读）
+nvtune fabric dump [--out DIR]                # 把 ClkDomains / PropRels 的原始数据块存盘，列出非零字（只读）
+nvtune fabric set [--xbar-mhz N] [--sys-mhz N] [--dry-run]
+                  # 也接受 --core-vdemand-mv / --xbar-vdemand-mv / --sys-vdemand-mv（-300..0）和 --msvdd-clock-ratio（0.5..1.3），
+                  # 但 0.4.0 校验后拒绝（字段未确认）
 ```
 
 全局选项：
@@ -98,7 +105,7 @@ nvtune override remove [--offline] [--instance ID] [--dry-run]   # --offline 不
 2. **单调性**：写曲线前，按电压排序检查“写入后的频率不随电压升高而下降”（基准频率 + 新偏移）。涉及本次改动的违例会被拒绝，除非加 `--allow-nonmonotonic`。曲线里原本就有、且与本次改动无关的违例只给警告。注意：单独抬高曲线中间的一个点通常会违反单调性，用区段写入（自动抬高上方的点）或整段平移。
 3. **读回校验**：每一步写完立即读回比对。曲线除了比较控制块里的偏移，还比较这次写过的点的生效频率（`freq − base` 与偏移相差须小于 15 MHz）。驱动存下了但没生效的点列在 `readback.clamped_points`，按读回不一致处理。驱动不支持读回的项目（锁表不可读时的锁频）标为 `verified: false` 并给出警告。
 4. **整体撤回**：某一步写入失败或读回不一致时，把这一步和之前所有步骤按相反顺序恢复到写入前读到的值，并再读回确认。撤回成功时退出码为 5（读回不一致）或 7（驱动调用失败）；撤回本身失败时退出码为 **6**，此时显卡状态**不是**原样。
-5. **写入顺序**：功耗墙 → 设新的锁频 → 曲线 → 全局偏移 → 释放锁频。这样一来，新的频率上限总是在曲线和偏移改变之前就设好，锁频的释放则放在最后。
+5. **写入顺序**：功耗墙 → 设新的锁频 → 曲线 → 全局偏移 → XBAR / SYS 偏移 → 释放锁频。这样一来，新的频率上限总是在曲线和偏移改变之前就设好，锁频的释放则放在最后。
 6. **全局核心偏移和曲线不同时写**：目标机上两者是同一份数据，后写的会覆盖先写的，所以同一个请求里同时出现核心偏移和曲线改动会被拒绝（退出码 4）。唯一例外是两者都归 0（`reset-stock`）。显存偏移不受影响。
 7. **最后复查**：多步请求全部写完后，把每一步再读回一次（输出里的 `final_check`）。某一步的结果被后面的步骤改掉时，整个请求撤回，退出码 5。
 8. **权限**：写命令在非管理员进程里一律拒绝（退出码 3），程序不会自己提权。
@@ -191,7 +198,8 @@ nvtune override remove                                 # 撤回；再重启一�
 - `nvtune_apply: 1` 必须有。各节都可以省略，但至少要有一节。**未知的键一律报错**，防止拼写错误被静默忽略。
 - `power`：`percent`、`mw`、`default: true` 三选一。
 - `offsets`：`core_mhz`、`mem_mhz`（mVolt+ 刻度）、`mem_nvml_mhz`（NVML 刻度；不能和 `mem_mhz` 同时出现）、`pstate`（默认 0）。`core_mhz` 不能和 `curve` 出现在同一个文件里（都归 0 的情况除外），见安全规则第 6 条。
-- `lock`：`{min_mhz, max_mhz}` 或字符串 `"release"`。
+- `lock`：`{min_mhz, max_mhz}` 或字符串 `"release"`。`min_mhz` 不能低于 `status.lock.range.min_mhz`（目标机 180）。
+- `fabric`：`xbar_mhz`、`sys_mhz`（整数 MHz）；`core_vdemand_mv`、`xbar_vdemand_mv`、`sys_vdemand_mv`（整数 mV，−300..0）和 `msvdd_clock_ratio`（数字，0.5..1.3）能解析，但 0.4.0 校验后拒绝。示例：[examples/apply_fabric_example.json](examples/apply_fabric_example.json)。
 - `curve.points[]`：每项 `voltage_uv` 和 `index` 二选一，外加 `offset_khz`。
 - `curve.ranges[]`：每项 `from_uv`、`to_uv`、`offset_khz` 都必须有，含义同命令行的区段写入。`raise_above`（默认 `true`，只能和 `ranges` 一起出现）控制是否自动抬高区段以上的点。
 - `reset_others: true` 表示没列出的可编辑点全部归零（即整条曲线由这份文件完整描述）；自动抬高在归零之前计算，所以被抬高的点不会被归零。
@@ -199,9 +207,20 @@ nvtune override remove                                 # 撤回；再重启一�
 
 示例：[examples/apply_example.json](examples/apply_example.json)、[examples/apply_range_example.json](examples/apply_range_example.json)（数值只是占位）。
 
+### Fabric（XBAR / SYS 偏移；vdemand 和 MSVDD 比例待标定）
+
+- XBAR / SYS 偏移走 NVAPI 私有的 ClkDomains 控制块（`0xF58938F5` 读、`0xD14B69CF` 写，版本字 `0x000261A4`）：第 1 项是 XBAR，第 3 项是 SYS，偏移在每项的 `+0x114`（kHz）。出处和依据见 interfaces.md §7。
+- 写之前检查：版本字、这几项开头的标记 `0x0F`、正在运行的 VBIOS 时钟表里 XBAR 在第 1 行、SYS 在第 3 行（与驱动结构的项号一致）。不对就拒绝，一个字节也不写。
+- 允许范围取自正在运行的 VBIOS 时钟表（目标机 −1000..+1000 MHz）；读不到 VBIOS 时用原厂表的 −1000..+1000，并给出警告。
+- 写法：读出整块，只改要改的那两个字，整块写回，再读回。读回时这两个字必须等于目标，**块里其他任何字都不能变**，核心曲线的点偏移也不能变（防止驱动把这次写入当成全局核心偏移），否则撤回，退出码 5。撤回时把整块写回写入前的样子。
+- 输出里的 `readback.measured` 是 `CLK_MEASURE`（`0x527FC458`）读到的实际 GPC / XBAR / SYS 频率，只作参考（空载时 XBAR 不一定变）。
+- vdemand 只允许降（−300..0 mV），MSVDD 比例只允许 0.5..1.3。这两类 0.4.0 只校验不写，原因见上。
+
+锁频下限：`lock` 的 `min_mhz` 不能写 0（允许范围的下限是驱动报告的最低 P-state 频率，目标机是 180 MHz，见 `status.lock.range.min_mhz`），超范围照例拒绝、不截断。要“只限上限、空闲照样降频”，写 `min_mhz: 180`。这和 mVolt+ 的 `--clock-range 0,MAX` 应当等效，但目标机上还没验证（target_validation.md §10.4）。
+
 ### reset-stock
 
-依次执行：功耗墙回到指定值（`--power-percent` / `--power-mw` / `--power-default`）→ 所有可编辑曲线点偏移清零 → P0 的核心和显存偏移清零（其他 P-state 中读出非零的也清零）→ 释放锁频。同样是一个事务。
+依次执行：功耗墙回到指定值（`--power-percent` / `--power-mw` / `--power-default`）→ 所有可编辑曲线点偏移清零 → P0 的核心和显存偏移清零（其他 P-state 中读出非零的也清零）→ XBAR / SYS 偏移归零（读出非零时才写；ClkDomains 读不出或布局不认识时跳过，写进 `reset_notes`）→ 释放锁频。同样是一个事务。vdemand 和 MSVDD 比例 0.4.0 不归零；它们的候选字段读出非零时，`reset_notes` 里会提示。
 
 注意：Afterburner 走的写入路径 NVML 读不到（见 interfaces.md §6 第 6 条），`reset-stock` 也清不掉。是否真的回到原厂，以读回加实测频率为准，必要时重启驱动。
 
@@ -215,15 +234,16 @@ src/core/json.cpp       极简 JSON 解析/输出（不引入第三方库）
 src/core/vbios.cpp      GB20x VBIOS 解析、完整性检查、GPC 范围修改（纯字节操作）
 src/core/hash.cpp       SHA-256 / SHA-384（FIPS 180-4）
 src/core/override.cpp   override 命令逻辑；系统接口见 override_host.h
+src/core/fabric.cpp     XBAR / SYS：ClkDomains 布局检查、范围、写入步骤、status / dump
 src/mock/               模拟后端（模拟一张 5090，可注入各种故障）、合成 VBIOS、内存版注册表（--mock 不碰真实注册表）
 src/win/nvml_min.h      用到的 NVML 声明（带出处）
 src/win/nvapi_private.h NVAPI 函数 ID 和私有结构体（每项都注明出处，用 static_assert 校验布局）
 src/win/real_backend.cpp 真实后端
 src/win/override_host_win.cpp  SetupAPI + 驱动键注册表 + 备份文件
 src/main.cpp            入口：UTF-16 参数转 UTF-8，输出一行 JSON
-tests/test_main.cpp     单元测试（70 项）
+tests/test_main.cpp     单元测试（86 项）
 ```
 
 ## 单元测试覆盖
 
-全部用模拟后端，不碰显卡：范围校验（功耗、全局偏移、显存刻度、锁频、点偏移、点选择）、单调性（拒绝、放行、整体平移）、区段写入（自动抬高、关闭抬高、超范围、无点、重叠、抬高超限）、叠加判定（容差、`global_is_per_point`、截断点单独列出、NVML 读数过时）、曲线写入后的生效频率校验（存下但不生效时撤回）、全局核心偏移与曲线同请求被拒、多步请求的最后复查、读回不一致时撤回（曲线、功耗、锁频、多步 apply 按逆序全部恢复、写入失败、撤回本身失败）、dry-run 不写（所有写命令）、无管理员权限时拒绝写、多卡与非 5090 的处理、reset-stock、apply 文件的严格解析、命令行错误。override：SHA 标准向量；合成 GB20x 镜像的解析、完整性（篡改检测）、GPC 修改（只改声明过的字节、可逆）、未知布局拒绝；`dump`；`set` 的各种拒绝（已有 override、GSP 模式、设备不符、无权限、范围、NVML 与镜像不符、镜像不完整、找不到适配器）都不写注册表；dry-run；写失败和读回不一致时撤回；备份失败不写；重启前后的 `verify`（未重启不动、生效、NVML 不对或镜像不对时撤回、撤回失败退出码 6）；`remove`（离线不加载驱动、按实例选择、拒删别人的值、清理残留标记、幂等）；NvAPI 读出不完整（在最后一个镜像中间结束，或填满缓冲区）时能解析、`set` 要求 `--rom` 并做前缀比对，前缀太短时拒绝；`inspect` 只读。设置环境变量 `NVTUNE_REAL_ROM` 指向一份读出文件时，还会解析这份真实读出（目标机 9.1 的读出可以解析：GPC −1000..1000，已有部分完整性一致）。
+全部用模拟后端，不碰显卡：范围校验（功耗、全局偏移、显存刻度、锁频、点偏移、点选择）、单调性（拒绝、放行、整体平移）、区段写入（自动抬高、关闭抬高、超范围、无点、重叠、抬高超限）、叠加判定（容差、`global_is_per_point`、截断点单独列出、NVML 读数过时）、曲线写入后的生效频率校验（存下但不生效时撤回）、全局核心偏移与曲线同请求被拒、多步请求的最后复查、读回不一致时撤回（曲线、功耗、锁频、多步 apply 按逆序全部恢复、写入失败、撤回本身失败）、dry-run 不写（所有写命令）、无管理员权限时拒绝写、多卡与非 5090 的处理、reset-stock、apply 文件的严格解析、命令行错误。override：SHA 标准向量；合成 GB20x 镜像的解析、完整性（篡改检测）、GPC 修改（只改声明过的字节、可逆）、未知布局拒绝；`dump`；`set` 的各种拒绝（已有 override、GSP 模式、设备不符、无权限、范围、NVML 与镜像不符、镜像不完整、找不到适配器）都不写注册表；dry-run；写失败和读回不一致时撤回；备份失败不写；重启前后的 `verify`（未重启不动、生效、NVML 不对或镜像不对时撤回、撤回失败退出码 6）；`remove`（离线不加载驱动、按实例选择、拒删别人的值、清理残留标记、幂等）；NvAPI 读出不完整（在最后一个镜像中间结束，或填满缓冲区）时能解析、`set` 要求 `--rom` 并做前缀比对，前缀太短时拒绝；`inspect` 只读。fabric：布局识别（版本字、标记）、范围来自 VBIOS 时钟表或回退值、XBAR / SYS 写入和读回、驱动截断时撤回、块里别的字被改或核心曲线被改时撤回、写入失败、dry-run 和权限、vdemand / 比例的范围检查和拒绝、apply 里的 `fabric` 节（后面的步骤失败时一起撤回）、reset-stock 归零和跳过、`fabric dump` 只读存盘。设置环境变量 `NVTUNE_REAL_ROM` 指向一份读出文件时，还会解析这份真实读出（目标机 9.1 的读出可以解析：GPC −1000..1000，已有部分完整性一致）。

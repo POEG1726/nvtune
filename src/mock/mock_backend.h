@@ -58,6 +58,16 @@ public:
     std::vector<uint8_t> vbiosImage;
     bool failReadVbios = false;
 
+    // Fabric blocks as the driver returns them (default: the pinned V2
+    // ClkDomains layout, PropRels with the stock ratio 0xE660).
+    std::vector<uint8_t> clkDomains, propRelsInfo, propRelsControl;
+    bool failReadFabric = false;
+    bool failSetFabric = false;
+    std::optional<int32_t> xbarClampMaxKhz;    // driver silently clamps the XBAR offset above this
+    bool fabricWriteTouchesOtherDword = false; // driver also changes an unrelated dword
+    bool fabricWriteMovesCurve = false;        // driver rewrites the core curve on a ClkDomains write
+    uint32_t measureXbarBaseKhz = 1800000, measureSysBaseKhz = 1700000;
+
     // ---- failure injection -------------------------------------------------
     std::optional<int32_t> curveClampMaxKhz;   // driver silently clamps point offsets above this
     // Driver stores the point offset as written, but the effective frequency
@@ -104,6 +114,9 @@ public:
 
     Telemetry getTelemetry() override;
     std::vector<uint8_t> readVbiosImage() override;
+    std::vector<uint8_t> readFabricBlock(FabricBlock b) override;
+    void writeFabricBlock(FabricBlock b, const std::vector<uint8_t>& block) override;
+    uint32_t measureClockKhz(uint32_t domainBit) override;
 
 private:
     void countWrite(const std::string& what);

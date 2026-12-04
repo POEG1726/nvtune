@@ -1,0 +1,6 @@
+{
+  "nvtune_apply": 1,
+  "comment": "placeholder values; XBAR/SYS offsets only (0.4.0)",
+  "lock": { "min_mhz": 180, "max_mhz": 2722 },
+  "fabric": { "xbar_mhz": 100, "sys_mhz": 0 }
+}

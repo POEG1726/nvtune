@@ -457,3 +457,101 @@ Get-ChildItem "$env:ProgramData\nvtune\override" -Recurse | Select-Object FullNa
 | 5 | 重启后 `verify`：退出码 / state / NVML 范围 | 0 / active / 所有 P 状态核心 −1000..2000，显存不变 | boot_id 580→581；重启后读出是完整的 875520 字节（sha 5790263b…），与写入的一致 |
 | 6 | +1000 以上的点偏移是否生效 | 生效：点 0 / 点 70 +1200、点 70 +1500 都 “run at base + offset”；全局 +1200 时 1 GHz 以上各点生效偏移 1200 | 用 0.2.1 测 |
 | 7 | `remove` + 重启后 NVML 范围 | | |
+
+
+## 10. 0.4.0 fabric（request_04）
+
+程序文件名 `nvtune-0.4.0.exe`，下文用 `$nv4 = "C:\path\to\nvtune-0.4.0.exe"`。0.4.0 的其他命令和 0.3.1 相同，gpuctl 可以整体换成它；但请先跑完 10.1，因为 `status` 现在也会调用 ClkDomains 读接口和 `CLK_MEASURE`（不读 VBIOS，不调用 PropRels）。
+
+这一版**只写 XBAR / SYS 时钟偏移**。vdemand 和 MSVDD 比例的写入要等 10.2 的标定结果，下一版再开放。机制和出处见 interfaces.md §7。
+
+全部在空载下做，不打断正在跑的扫描（10.1 是只读的，随时可以跑）。
+
+### 10.1 只读（管理员 PowerShell）
+
+```powershell
+& $nv4 version                 # 0.4.0
+& $nv4 fabric status
+& $nv4 fabric dump             # 存到 %ProgramData%\nvtune\override\fabric-dumps\<时间>\
+& $nv4 status                  # 看新增的 fabric 一节；其余字段和 0.3.1 相同
+```
+
+`fabric status` 预期：
+- `clk_domains.version_word = "0x000261A4"`，`layout = "v2 (pinned)"`（没有 `layout_error`）；
+- `clk_domains.xbar.range` 和 `sys.range` 是 −1000..1000，`source` 是 “running VBIOS clock table, row 1 / row 3”；
+- `entries` 8 项，`marker` 都是 `0x0000000F`；在没用过 mVolt+ 的 fabric 设置时，`freq_offset_khz`、`field_0x118`、`field_0x11c` 应当都是 0（不是 0 就记下来，可能是 mVolt+ 以前留下的）；
+- `prop_rels.info.version_word = "0x00015798"`，`prop_rels.control.version_word = "0x0001075C"`，两边的 `stock_ratio_offsets` 各至少有一个位置；
+- `measured.gpc_khz / xbar_khz / sys_khz` 是合理的频率（空载时都不高）。
+
+任何一项调用报错（例如 `NVAPI_INCOMPATIBLE_STRUCT_VERSION`）或布局不对，到此为止，把 JSON 和 dump 目录发给我。这种情况下 `fabric set` 会拒绝，不会写。
+
+### 10.2 标定：用 mVolt+ 作对照，找出 vdemand 和比例的字段（需要用户同意）
+
+调用方的 gpuctl 已不再用 mVolt+。这里只是**一次性的空载标定**：让 mVolt+ 写一个已知的值，nvtune 只读，比较前后的原始块，就知道 mVolt+ 改的是哪个字段，不需要反编译。所有值都是“降”的方向，幅度很小，每项写完马上归零。是否做由你和用户决定；不做的话，vdemand 和比例这几项就先跳过。
+
+顺序（每一步都是“mVolt+ 设一项 → `fabric dump --out` → mVolt+ 把这一项设回原厂”）：
+
+| 步 | mVolt+ 设置 | dump 目录 |
+|---|---|---|
+| 0 | （不动，原厂） | `C:\fab\00_stock` |
+| 1 | XBAR 偏移 −15 MHz | `C:\fab\01_xbar_off` |
+| 2 | SYS 偏移 −30 MHz | `C:\fab\02_sys_off` |
+| 3 | core vdemand −10 mV | `C:\fab\03_core_vd` |
+| 4 | xbar vdemand −20 mV | `C:\fab\04_xbar_vd` |
+| 5 | sys vdemand −30 mV | `C:\fab\05_sys_vd` |
+| 6 | MSVDD 时钟比例 0.85 | `C:\fab\06_ratio` |
+| 7 | 全部回原厂之后 | `C:\fab\07_stock_again` |
+
+```powershell
+& $nv4 fabric dump --out C:\fab\00_stock
+# mVolt+ 设第 1 项，然后：
+& $nv4 fabric dump --out C:\fab\01_xbar_off
+# mVolt+ 把第 1 项设回 0，再做下一项……
+```
+
+mVolt+ 的命令行参数名（`--xbar-offset`、`--sys-offset`、`--core-vdemand`、`--xbar-vdemand`、`--sys-vdemand`、`--msvdd-clock-ratio`）以你手上的版本为准。每一步只改一项，这样差异只来自这一项。dump 目录必须是新的（nvtune 不覆盖已有文件）。
+
+要发给我的：8 个 dump 目录（每个 3 个 `.bin`）和每一步 mVolt+ 的完整输出。预期第 1、2 步只有 `clk_domains_control.bin` 里第 1 / 3 项的 `+0x114` 变（`-15000` / `-30000`），这同时验证了 0.4.0 已经在写的字段；第 3–5 步告诉我 vdemand 在哪个字段、单位是什么；第 6 步告诉我比例在 `prop_rels_control.bin` 的哪个位置；第 7 步应当和第 0 步逐字节相同。
+
+### 10.3 nvtune 写 XBAR / SYS（空载）
+
+```powershell
+& $nv4 --dry-run fabric set --xbar-mhz -15
+& $nv4 fabric set --xbar-mhz -15             # 预期 0；steps[0].readback.xbar_khz = -15000
+& $nv4 fabric dump --out C:\fab\11_nvtune_xbar
+& $nv4 fabric set --xbar-mhz 0
+& $nv4 fabric set --sys-mhz -30
+& $nv4 fabric set --sys-mhz 0
+& $nv4 curve get                             # 曲线点偏移和写入前相同
+```
+
+做过 10.2 的话，`11_nvtune_xbar\clk_domains_control.bin` 应当和 `01_xbar_off` 的同名文件 sha256 相同（nvtune 和 mVolt+ 写出的是同一块数据）。
+
+退出码 5 时看 `error.detail.steps[0].readback`：`other_changed_dwords` 表示驱动改了块里别的字，`message` 里提到 curve 表示这次写入改动了核心曲线。两种情况都已经撤回，把 JSON 发给我。
+
+可选（由你决定是否在负载下做）：锁住核心频率加轻负载，`fabric set --xbar-mhz 100`，看 `fabric status` 的 `measured.xbar_khz` 是否约高 100 MHz，然后设回 0。
+
+### 10.4 reset-stock 和锁频下限
+
+```powershell
+& $nv4 fabric set --xbar-mhz -15
+& $nv4 reset-stock --power-percent 90        # 输出里有 fabric_clocks 一步；之后 fabric status 的 xbar 为 0
+& $nv4 lock --core 180,2722                  # 下限写最低值
+& $nv4 status                                # lock.state：max 2722，min 180；空载 telemetry.core_mhz 应当照样降下来
+& $nv4 lock --release
+```
+
+`lock --core 0,2722` 会因为低于允许范围（180）被拒绝，退出码 4，这是预期的。
+
+### 10.5 记录表
+
+| # | 项目 | 结果 | 备注 |
+|---|---|---|---|
+| 1 | `fabric status`：版本字 / layout / 范围 / 标记 / 电压字段 / 比例位置 / 实测频率 | | |
+| 2 | `status` 的 fabric 一节 | | |
+| 3 | 标定 1–2：XBAR / SYS 偏移改的字段 | | |
+| 4 | 标定 3–5：vdemand 改的字段和数值 | | |
+| 5 | 标定 6：比例改的位置和数值 | | |
+| 6 | 标定 7 与 0 是否逐字节相同 | | |
+| 7 | 10.3 nvtune 写 XBAR / SYS：退出码 / 读回 / 曲线不变 / 与 mVolt+ 的块是否相同 | | |
+| 8 | 10.4 reset-stock、锁频下限 180 时空载是否降频 | | |

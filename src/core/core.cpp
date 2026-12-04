@@ -9,6 +9,8 @@
 #include <map>
 #include <set>
 
+#include "steps.h"
+
 namespace nvtune {
 
 // ---- small helpers -------------------------------------------------------
@@ -528,29 +530,18 @@ Json buildStatus(IGpuBackend& backend, const DeviceInfo& dev, const Options& opt
         tj.set("errors", ej);
     }
     out.set("telemetry", tj);
+
+    try {
+        out.set("fabric", buildFabricStatus(backend, false));
+    } catch (const std::exception& e) {
+        out.set("fabric", errorJson(e));
+    }
     return out;
 }
 
 // ---- transactional executor ----------------------------------------------
 
 namespace {
-
-struct Verification {
-    bool ok = true;         // read-back matches (or could not be checked, see verified)
-    bool verified = true;   // false: no read-back path, result is unverified
-    std::string message;
-    Json readback;
-};
-
-struct Step {
-    std::string name;
-    Json before;
-    Json target;
-    std::function<void()> write;
-    std::function<Verification()> verify;
-    std::function<void()> undo;
-    std::function<Verification()> verifyUndo;
-};
 
 Json powerJson(uint32_t mw, uint32_t defaultMw) {
     Json j = Json::object();
@@ -692,7 +683,7 @@ Json executePlan(IGpuBackend& backend, const Plan& plan, const Options& opt) {
 
     std::vector<std::string> problems;
     std::vector<std::string> warnings;
-    std::vector<Step> powerSteps, lockSetSteps, curveSteps, offsetSteps, lockReleaseSteps;
+    std::vector<Step> powerSteps, lockSetSteps, curveSteps, offsetSteps, fabricSteps, lockReleaseSteps;
 
     // -- power ------------------------------------------------------------
     int powerSources = (plan.powerPercent ? 1 : 0) + (plan.powerMw ? 1 : 0) + (plan.powerDefault ? 1 : 0);
@@ -1101,6 +1092,9 @@ Json executePlan(IGpuBackend& backend, const Plan& plan, const Options& opt) {
                                "later write would overwrite the earlier one; run them as two separate commands");
     }
 
+    // -- fabric clocks (XBAR / SYS) ---------------------------------------------
+    planFabric(backend, plan.fabric, fabricSteps, problems, warnings);
+
     if (!problems.empty()) {
         Json pj = Json::array();
         for (auto& p : problems) pj.push(p);
@@ -1114,7 +1108,7 @@ Json executePlan(IGpuBackend& backend, const Plan& plan, const Options& opt) {
     // Order matters for safety: a new lock (ceiling) is armed before the curve
     // and offsets change, and a lock release happens only after them.
     std::vector<Step> steps;
-    for (auto* group : {&powerSteps, &lockSetSteps, &curveSteps, &offsetSteps, &lockReleaseSteps})
+    for (auto* group : {&powerSteps, &lockSetSteps, &curveSteps, &offsetSteps, &fabricSteps, &lockReleaseSteps})
         for (auto& s : *group) steps.push_back(std::move(s));
 
     Json result = Json::object();
@@ -1310,7 +1304,7 @@ int64_t intField(const Json& obj, const std::string& key, const std::string& whe
 }  // namespace
 
 Plan parseApplyFile(const Json& doc) {
-    onlyKeys(doc, "apply file", {"nvtune_apply", "comment", "power", "offsets", "lock", "curve"});
+    onlyKeys(doc, "apply file", {"nvtune_apply", "comment", "power", "offsets", "lock", "curve", "fabric"});
     if (!doc.has("nvtune_apply") || !doc.get("nvtune_apply").isInt() || doc.get("nvtune_apply").asInt() != 1)
         throw usageError("apply file must contain \"nvtune_apply\": 1");
 
@@ -1409,6 +1403,25 @@ Plan parseApplyFile(const Json& doc) {
         }
         if (plan.curveEdits.empty() && plan.curveRanges.empty() && !plan.curveResetOthers)
             throw usageError("curve has no points / ranges and reset_others is not true");
+    }
+
+    if (const Json* f = doc.find("fabric")) {
+        onlyKeys(*f, "fabric",
+                 {"xbar_mhz", "sys_mhz", "core_vdemand_mv", "xbar_vdemand_mv", "sys_vdemand_mv", "msvdd_clock_ratio"});
+        auto opt = [&](const char* key) -> std::optional<int> {
+            if (!f->has(key)) return std::nullopt;
+            return static_cast<int>(intField(*f, key, "fabric", -100000, 100000));
+        };
+        plan.fabric.xbarMhz = opt("xbar_mhz");
+        plan.fabric.sysMhz = opt("sys_mhz");
+        plan.fabric.coreVdemandMv = opt("core_vdemand_mv");
+        plan.fabric.xbarVdemandMv = opt("xbar_vdemand_mv");
+        plan.fabric.sysVdemandMv = opt("sys_vdemand_mv");
+        if (f->has("msvdd_clock_ratio")) {
+            if (!f->get("msvdd_clock_ratio").isNumber()) throw usageError("fabric.msvdd_clock_ratio must be a number");
+            plan.fabric.ratio = f->get("msvdd_clock_ratio").asDouble();
+        }
+        if (!plan.fabric.any()) throw usageError("fabric has no setting");
     }
 
     if (plan.empty()) throw usageError("apply file contains nothing to apply");
