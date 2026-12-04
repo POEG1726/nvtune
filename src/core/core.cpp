@@ -228,8 +228,13 @@ Json buildCurveReport(IGpuBackend& backend, const Options& opt) {
     }
 
     const int64_t globalKhz = globalMhz ? static_cast<int64_t>(*globalMhz) * 1000 : 0;
+    // Blackwell effective frequencies sit on a 15 MHz grid (617.42: floored,
+    // residual -3..-10 MHz on the target), so residuals are compared with a
+    // tolerance of strictly less than one bin.
+    constexpr int64_t kTolKhz = 15000;
+    auto near = [](int64_t a, int64_t b) { return (a > b ? a - b : b - a) < kTolKhz; };
     int editable = 0;
-    int compared = 0, equalGlobal = 0, equalZero = 0;
+    int compared = 0, equalGlobal = 0, equalZero = 0, offsetIsGlobal = 0;
     int64_t residMin = std::numeric_limits<int64_t>::max(), residMax = std::numeric_limits<int64_t>::min();
     int64_t maxTotal = std::numeric_limits<int64_t>::min();
     Json points = Json::array();
@@ -260,8 +265,9 @@ Json buildCurveReport(IGpuBackend& backend, const Options& opt) {
                 residMin = std::min(residMin, resid);
                 residMax = std::max(residMax, resid);
                 maxTotal = std::max(maxTotal, total);
-                if (globalMhz && resid == globalKhz) ++equalGlobal;
-                if (resid == 0) ++equalZero;
+                if (globalMhz && near(resid, globalKhz)) ++equalGlobal;
+                if (near(resid, 0)) ++equalZero;
+                if (globalMhz && p.offsetKhz == globalKhz) ++offsetIsGlobal;
             }
         }
         points.push(pj);
@@ -289,18 +295,37 @@ Json buildCurveReport(IGpuBackend& backend, const Options& opt) {
         st.set("global_core_offset_khz", globalMhz ? Json(globalKhz) : Json());
         st.set("residual_khz_min", residMin);
         st.set("residual_khz_max", residMax);
+        st.set("residual_tolerance_khz", kTolKhz);
         st.set("points_residual_equals_global", equalGlobal);
         st.set("points_residual_zero", equalZero);
+        st.set("points_offset_equals_global", offsetIsGlobal);
         st.set("max_total_offset_khz", maxTotal);
-        std::string interp;
-        if (globalMhz && equalGlobal == compared && globalKhz != 0)
-            interp = "additive: freq = base + point_offset + global_offset on every compared point";
-        else if (equalZero == compared && globalKhz != 0)
-            interp = "global offset not visible in curve status: freq = base + point_offset";
-        else if (globalKhz == 0)
+        // verdict: stable machine-readable code; interpretation: prose.
+        std::string verdict, interp;
+        if (!globalMhz) {
+            verdict = "global_unknown";
+            interp = "NVML global core offset could not be read; stacking cannot be judged";
+        } else if (globalKhz == 0) {
+            verdict = "global_zero";
             interp = "global offset is 0; set a non-zero global offset to test stacking";
-        else
+        } else if (offsetIsGlobal == compared && equalZero == compared) {
+            verdict = "global_is_per_point";
+            interp = "every point offset equals the NVML global reading and freq = base + point_offset "
+                     "(within one 15 MHz bin): the global offset and the per-point offsets are the same data, "
+                     "not two stacked layers";
+        } else if (equalGlobal == compared) {
+            verdict = "additive";
+            interp = "additive: freq = base + point_offset + global_offset on every compared point "
+                     "(within one 15 MHz bin)";
+        } else if (equalZero == compared) {
+            verdict = "point_only";
+            interp = "global offset not visible in curve status: freq = base + point_offset "
+                     "(within one 15 MHz bin), point offsets differ from the global reading";
+        } else {
+            verdict = "mixed";
             interp = "mixed: inspect per-point residual_khz (possible clamping at the top of the curve or base drift)";
+        }
+        st.set("verdict", verdict);
         st.set("interpretation", interp);
     }
     analysis.set("stacking", st);
@@ -684,7 +709,8 @@ Json executePlan(IGpuBackend& backend, const Plan& plan, const Options& opt) {
     }
 
     // -- curve ------------------------------------------------------------
-    if (!plan.curveEdits.empty() || plan.curveResetOthers) {
+    Json autoRaised = Json::array();
+    if (plan.hasCurve()) {
         VfCurve curve = backend.getCurve();
         std::optional<PointRange> range;
         try {
@@ -758,6 +784,81 @@ Json executePlan(IGpuBackend& backend, const Plan& plan, const Options& opt) {
             }
             target[pt->index] = e.offsetKhz;
         }
+
+        // Voltage ranges: every editable point inside gets the same offset.
+        for (const auto& r : plan.curveRanges) {
+            const std::string label = std::to_string(r.fromUv) + ".." + std::to_string(r.toUv) + " uV";
+            if (r.fromUv > r.toUv) {
+                problems.push_back("curve range " + label + ": from is above to");
+                continue;
+            }
+            if (range && (r.offsetKhz < range->minKhz || r.offsetKhz > range->maxKhz)) {
+                problems.push_back("offset " + std::to_string(r.offsetKhz) + " kHz for curve range " + label +
+                                   " is outside the allowed range " + std::to_string(range->minKhz) + ".." +
+                                   std::to_string(range->maxKhz) + " kHz (" + range->source + ")");
+                continue;
+            }
+            int hits = 0;
+            for (const auto& p : curve.points) {
+                if (!p.editable || p.voltageUv < r.fromUv || p.voltageUv > r.toUv) continue;
+                ++hits;
+                if (target.count(p.index)) {
+                    problems.push_back("curve point index " + std::to_string(p.index) + " (" +
+                                       std::to_string(p.voltageUv) + " uV) is covered by more than one point/range");
+                    continue;
+                }
+                target[p.index] = r.offsetKhz;
+            }
+            if (hits == 0) problems.push_back("no editable curve point in range " + label);
+        }
+
+        // Blackwell-style monotonic fix-up above the ranges: raise, never lower.
+        if (!plan.curveRanges.empty() && plan.raiseAbove) {
+            uint32_t lowestUv = std::numeric_limits<uint32_t>::max();
+            for (const auto& r : plan.curveRanges) lowestUv = std::min(lowestUv, r.fromUv);
+            const std::map<int, int32_t> named = target;
+            std::vector<const VfPoint*> pts;
+            for (const auto& p : curve.points)
+                if (p.editable && p.voltageUv >= lowestUv) pts.push_back(&p);
+            std::stable_sort(pts.begin(), pts.end(), [](const VfPoint* a, const VfPoint* b) {
+                if (a->voltageUv != b->voltageUv) return a->voltageUv < b->voltageUv;
+                return a->index < b->index;
+            });
+            int64_t envelope = std::numeric_limits<int64_t>::min();
+            for (const VfPoint* p : pts) {
+                const int64_t base = pointBaseKhz(*p);
+                auto t = named.find(p->index);
+                int32_t offNow = t != named.end() ? t->second : (plan.curveResetOthers ? 0 : before[p->index]);
+                int64_t f = base + offNow;
+                if (t == named.end() && f < envelope) {
+                    const int64_t need = envelope - base;
+                    if (need > std::numeric_limits<int32_t>::max() || (range && need > range->maxKhz)) {
+                        problems.push_back("keeping the curve monotonic would raise point index " +
+                                           std::to_string(p->index) + " (" + std::to_string(p->voltageUv) +
+                                           " uV) to an offset of " + std::to_string(need) +
+                                           " kHz, above the allowed maximum" +
+                                           (range ? " " + std::to_string(range->maxKhz) + " kHz (" + range->source + ")"
+                                                  : std::string()));
+                        break;
+                    }
+                    Json aj = Json::object();
+                    aj.set("index", p->index);
+                    aj.set("voltage_uv", p->voltageUv);
+                    aj.set("before_offset_khz", before[p->index]);
+                    aj.set("offset_khz", need);
+                    aj.set("predicted_freq_khz", envelope);
+                    autoRaised.push(aj);
+                    target[p->index] = static_cast<int32_t>(need);
+                    f = envelope;
+                }
+                envelope = std::max(envelope, f);
+            }
+            if (autoRaised.size())
+                warnings.push_back(std::to_string(autoRaised.size()) +
+                                   " point(s) above the range were raised to keep the curve monotonic "
+                                   "(see curve_auto_raised)");
+        }
+
         if (plan.curveResetOthers)
             for (const auto& kv : before)
                 if (!target.count(kv.first)) target[kv.first] = 0;
@@ -846,6 +947,25 @@ Json executePlan(IGpuBackend& backend, const Plan& plan, const Options& opt) {
         offsetSteps.push_back(std::move(s));
     }
 
+    // On 5090 / 617.42 the NVML global core offset is stored as the per-point
+    // offsets (feedback_01): writing it after the curve step would overwrite
+    // the curve (and its undo would overwrite it again). Only the reset-stock
+    // shape, where both end at 0, is consistent either way.
+    {
+        bool coreOffset = false, coreAllZero = true;
+        for (const auto& r : plan.offsets)
+            if (r.domain == ClockDomain::Core) {
+                coreOffset = true;
+                coreAllZero = coreAllZero && r.nvmlMhz == 0;
+            }
+        bool curveToZero = plan.curveResetOthers && plan.curveRanges.empty();
+        for (const auto& e : plan.curveEdits) curveToZero = curveToZero && e.offsetKhz == 0;
+        if (coreOffset && plan.hasCurve() && !(coreAllZero && curveToZero))
+            problems.push_back("the global core offset and curve point offsets cannot be changed in the same request: "
+                               "on this driver the global core offset is stored as the per-point offsets, so the "
+                               "later write would overwrite the earlier one; run them as two separate commands");
+    }
+
     if (!problems.empty()) {
         Json pj = Json::array();
         for (auto& p : problems) pj.push(p);
@@ -864,6 +984,7 @@ Json executePlan(IGpuBackend& backend, const Plan& plan, const Options& opt) {
 
     Json result = Json::object();
     result.set("dry_run", opt.dryRun);
+    if (autoRaised.size()) result.set("curve_auto_raised", autoRaised);
     Json warnJ = Json::array();
     for (auto& w : warnings) warnJ.push(w);
 
@@ -884,47 +1005,20 @@ Json executePlan(IGpuBackend& backend, const Plan& plan, const Options& opt) {
     }
 
     int writes = 0;
-    for (size_t i = 0; i < steps.size(); ++i) {
-        Step& s = steps[i];
-        Json sj = Json::object();
-        sj.set("name", s.name);
-        sj.set("before", s.before);
-        sj.set("target", s.target);
 
-        std::optional<NvtuneError> writeErr;
-        Verification v;
-        try {
-            ++writes;
-            s.write();
-            v = s.verify();
-        } catch (const NvtuneError& e) {
-            writeErr = e;
-        } catch (const std::exception& e) {
-            writeErr = NvtuneError(ExitCode::Error, "internal", e.what());
-        }
-
-        if (!writeErr && v.ok) {
-            sj.set("readback", v.readback);
-            sj.set("verified", v.verified);
-            if (!v.verified) warnJ.push(s.name + ": " + v.message);
-            sj.set("status", "applied");
-            stepsJ.push(sj);
-            continue;
-        }
-
-        // ---- failure: roll back this step and every earlier one, newest first.
-        sj.set("status", writeErr ? "write_failed" : "readback_mismatch");
-        sj.set("error", writeErr ? std::string(writeErr->what()) : v.message);
-        if (!writeErr) sj.set("readback", v.readback);
-        stepsJ.push(sj);
-
+    // Rolls back steps [0, lastApplied], newest first, then throws. When
+    // failedStepThrew is set, the step at lastApplied is the one whose write
+    // call threw; it is only undone if its setting no longer reads as before.
+    auto rollbackAndThrow = [&](size_t lastApplied, const std::string& failedName,
+                                const std::optional<NvtuneError>& writeErr, bool failedStepThrew,
+                                const std::string& message, const Json& extra) {
         bool rollbackOk = true;
         Json rb = Json::array();
-        for (size_t k = i + 1; k-- > 0;) {
+        for (size_t k = lastApplied + 1; k-- > 0;) {
             Json rj = Json::object();
             rj.set("name", steps[k].name);
             rj.set("restore_to", steps[k].before);
-            if (k == i && writeErr) {
+            if (k == lastApplied && failedStepThrew) {
                 // The write call itself failed. If the setting still reads as
                 // before, the driver did not apply anything: no undo needed.
                 try {
@@ -961,8 +1055,9 @@ Json executePlan(IGpuBackend& backend, const Plan& plan, const Options& opt) {
         }
 
         Json detail = Json::object();
-        detail.set("failed_step", s.name);
+        detail.set("failed_step", failedName);
         detail.set("steps", stepsJ);
+        for (const auto& kv : extra.members()) detail.set(kv.first, kv.second);
         Json rbj = Json::object();
         rbj.set("ok", rollbackOk);
         rbj.set("steps", rb);
@@ -971,15 +1066,79 @@ Json executePlan(IGpuBackend& backend, const Plan& plan, const Options& opt) {
 
         if (!rollbackOk)
             throw NvtuneError(ExitCode::RollbackFailed, "rollback_failed",
-                              "step '" + s.name + "' failed and the rollback did not fully succeed; GPU state is NOT "
-                              "the original - check detail.rollback and run 'nvtune status'",
+                              "step '" + failedName + "' failed and the rollback did not fully succeed; GPU state is "
+                              "NOT the original - check detail.rollback and run 'nvtune status'",
                               detail);
         if (writeErr)
             throw NvtuneError(writeErr->code, "write_failed",
-                              "step '" + s.name + "' failed (" + writeErr->what() + "); all changes were rolled back",
+                              "step '" + failedName + "' failed (" + writeErr->what() + "); all changes were rolled back",
                               detail);
         throw NvtuneError(ExitCode::ReadbackMismatch, "readback_mismatch",
-                          "step '" + s.name + "': " + v.message + "; all changes were rolled back", detail);
+                          "step '" + failedName + "': " + message + "; all changes were rolled back", detail);
+    };
+
+    for (size_t i = 0; i < steps.size(); ++i) {
+        Step& s = steps[i];
+        Json sj = Json::object();
+        sj.set("name", s.name);
+        sj.set("before", s.before);
+        sj.set("target", s.target);
+
+        std::optional<NvtuneError> writeErr;
+        Verification v;
+        try {
+            ++writes;
+            s.write();
+            v = s.verify();
+        } catch (const NvtuneError& e) {
+            writeErr = e;
+        } catch (const std::exception& e) {
+            writeErr = NvtuneError(ExitCode::Error, "internal", e.what());
+        }
+
+        if (!writeErr && v.ok) {
+            sj.set("readback", v.readback);
+            sj.set("verified", v.verified);
+            if (!v.verified) warnJ.push(s.name + ": " + v.message);
+            sj.set("status", "applied");
+            stepsJ.push(sj);
+            continue;
+        }
+
+        // ---- failure: roll back this step and every earlier one, newest first.
+        sj.set("status", writeErr ? "write_failed" : "readback_mismatch");
+        sj.set("error", writeErr ? std::string(writeErr->what()) : v.message);
+        if (!writeErr) sj.set("readback", v.readback);
+        stepsJ.push(sj);
+        rollbackAndThrow(i, s.name, writeErr, writeErr.has_value(), v.message, Json::object());
+    }
+
+    // Final cross-check: a later step must not have silently changed what an
+    // earlier step verified (e.g. a global offset rewriting curve points).
+    if (steps.size() > 1) {
+        Json fc = Json::array();
+        for (size_t i = 0; i < steps.size(); ++i) {
+            Json cj = Json::object();
+            cj.set("name", steps[i].name);
+            std::string why;
+            try {
+                Verification v = steps[i].verify();
+                cj.set("readback", v.readback);
+                if (!v.ok) why = v.message;
+            } catch (const std::exception& e) {
+                why = std::string("cannot read back: ") + e.what();
+            }
+            cj.set("status", why.empty() ? "ok" : "changed");
+            if (!why.empty()) cj.set("error", why);
+            fc.push(cj);
+            if (!why.empty()) {
+                Json extra = Json::object();
+                extra.set("final_check", fc);
+                rollbackAndThrow(steps.size() - 1, steps[i].name, std::nullopt, false,
+                                 "no longer reads back as applied after the later steps (" + why + ")", extra);
+            }
+        }
+        result.set("final_check", fc);
     }
 
     result.set("steps", stepsJ);
@@ -1066,7 +1225,29 @@ Plan parseApplyFile(const Json& doc) {
     }
 
     if (const Json* c = doc.find("curve")) {
-        onlyKeys(*c, "curve", {"points", "reset_others", "allow_nonmonotonic"});
+        onlyKeys(*c, "curve", {"points", "ranges", "raise_above", "reset_others", "allow_nonmonotonic"});
+        if (c->has("raise_above")) {
+            if (!c->get("raise_above").isBool()) throw usageError("curve.raise_above must be a boolean");
+            if (!c->has("ranges")) throw usageError("curve.raise_above only applies together with curve.ranges");
+            plan.raiseAbove = c->get("raise_above").asBool();
+        }
+        if (c->has("ranges")) {
+            const Json& rs = c->get("ranges");
+            if (!rs.isArray()) throw usageError("curve.ranges must be an array");
+            for (size_t i = 0; i < rs.size(); ++i) {
+                const Json& r = rs.at(i);
+                std::string where = "curve.ranges[" + std::to_string(i) + "]";
+                onlyKeys(r, where, {"from_uv", "to_uv", "offset_khz"});
+                for (const char* k : {"from_uv", "to_uv", "offset_khz"})
+                    if (!r.has(k)) throw usageError(where + " needs " + k);
+                CurveRangeEdit e;
+                e.fromUv = static_cast<uint32_t>(intField(r, "from_uv", where, 1, 3000000));
+                e.toUv = static_cast<uint32_t>(intField(r, "to_uv", where, 1, 3000000));
+                if (e.fromUv > e.toUv) throw usageError(where + ": from_uv is above to_uv");
+                e.offsetKhz = static_cast<int32_t>(intField(r, "offset_khz", where, i32min, i32max));
+                plan.curveRanges.push_back(e);
+            }
+        }
         if (c->has("reset_others")) {
             if (!c->get("reset_others").isBool()) throw usageError("curve.reset_others must be a boolean");
             plan.curveResetOthers = c->get("reset_others").asBool();
@@ -1091,8 +1272,8 @@ Plan parseApplyFile(const Json& doc) {
                 plan.curveEdits.push_back(e);
             }
         }
-        if (plan.curveEdits.empty() && !plan.curveResetOthers)
-            throw usageError("curve has no points and reset_others is not true");
+        if (plan.curveEdits.empty() && plan.curveRanges.empty() && !plan.curveResetOthers)
+            throw usageError("curve has no points / ranges and reset_others is not true");
     }
 
     if (plan.empty()) throw usageError("apply file contains nothing to apply");

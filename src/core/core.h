@@ -22,6 +22,13 @@ struct CurveEdit {
     int32_t offsetKhz = 0;
 };
 
+// Every editable point with fromUv <= voltage <= toUv gets offsetKhz.
+struct CurveRangeEdit {
+    uint32_t fromUv = 0;
+    uint32_t toUv = 0;
+    int32_t offsetKhz = 0;
+};
+
 struct OffsetRequest {
     ClockDomain domain = ClockDomain::Core;
     int pstate = 0;
@@ -43,12 +50,19 @@ struct Plan {
     uint32_t lockMaxMhz = 0;
 
     std::vector<CurveEdit> curveEdits;
+    std::vector<CurveRangeEdit> curveRanges;
+    // With ranges: walking up from the lowest range, every editable point not
+    // named by an edit or range whose predicted frequency would fall below the
+    // highest predicted frequency so far is raised to that frequency (only
+    // raised, never lowered; points below the lowest range are never touched).
+    bool raiseAbove = true;
     bool curveResetOthers = false;  // every editable point not listed goes to 0
     bool allowNonMonotonic = false;
 
+    bool hasCurve() const { return !curveEdits.empty() || !curveRanges.empty() || curveResetOthers; }
     bool empty() const {
         return !powerPercent && !powerMw && !powerDefault && offsets.empty() && lock == LockAction::None &&
-               curveEdits.empty() && !curveResetOthers;
+               !hasCurve();
     }
 };
 

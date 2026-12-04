@@ -73,8 +73,11 @@ struct VfPoint {
     uint32_t voltageUv = 0;       // status: voltage of this point
     std::optional<uint32_t> baseFreqKhz;      // status V3 vfTupleBase.freq (stock), if supported
     std::optional<uint32_t> baseVoltageUv;    // status V3 vfTupleBase.voltage
-    std::optional<int32_t> tupleOffsetFreqKhz;   // status V3 vfTupleOffset.freq (raw, meaning unconfirmed)
-    std::optional<int32_t> tupleOffsetVoltageUv; // status V3 vfTupleOffset.voltage (raw)
+    // status V3 vfTupleOffset (raw). Despite the name, on 5090 / 617.42 it reads
+    // equal to the effective (freq, voltage) of the point, not a delta
+    // (feedback_01). Reported as-is; no logic depends on it.
+    std::optional<int32_t> tupleOffsetFreqKhz;
+    std::optional<int32_t> tupleOffsetVoltageUv;
     int32_t offsetKhz = 0;        // control: per-point frequency offset
 };
 

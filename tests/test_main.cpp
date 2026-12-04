@@ -148,11 +148,13 @@ TEST(curve_get_lists_points_and_stacking_analysis) {
     CHECK_EQ(p40.get("residual_khz").asInt(), 100000);
     const Json& st = r.out.get("analysis").get("stacking");
     CHECK(st.get("interpretation").asString().rfind("additive", 0) == 0);
+    CHECK_EQ(st.get("verdict").asString(), std::string("additive"));
     CHECK(r.out.get("analysis").get("monotonic").asBool());
 
-    m->globalOffsetStacks = false;
+    m->globalModel = MockBackend::GlobalModel::NotVisible;
     r = run(m, {"curve", "get"});
     CHECK(r.out.get("analysis").get("stacking").get("interpretation").asString().find("not visible") != std::string::npos);
+    CHECK_EQ(r.out.get("analysis").get("stacking").get("verdict").asString(), std::string("point_only"));
 }
 
 TEST(curve_get_with_status_v1_layout) {
@@ -321,18 +323,18 @@ TEST(power_readback_mismatch_rolls_back) {
 
 TEST(multi_step_apply_rolls_back_all_on_mismatch) {
     auto m = mock();
-    m->coreOffsetClampMaxMhz = 50;  // core offset is the last step and will mismatch
+    m->memOffsetClampMaxMhz = 1000;  // memory offset is the last step and will mismatch
     std::string f = writeTemp("multi", R"({
         "nvtune_apply": 1,
         "power": {"percent": 90},
         "lock": {"min_mhz": 1000, "max_mhz": 2800},
-        "offsets": {"core_mhz": 100, "mem_mhz": 1000},
+        "offsets": {"mem_mhz": 1000},
         "curve": {"points": [{"index": 60, "offset_khz": 15000}]}
     })");
     Run r = run(m, {"apply", f});
     CHECK_EQ(r.code, 5);
     const Json& d = r.out.get("error").get("detail");
-    CHECK_EQ(d.get("failed_step").asString(), std::string("offset_core_p0"));
+    CHECK_EQ(d.get("failed_step").asString(), std::string("offset_mem_p0"));
     CHECK(d.get("rollback").get("ok").asBool());
     // Everything is back to stock.
     CHECK_EQ(m->power.currentMw, 575000u);
@@ -340,12 +342,12 @@ TEST(multi_step_apply_rolls_back_all_on_mismatch) {
     CHECK(allCurveZero(*m));
     CHECK_EQ(off(*m, 0, 0), 0);
     CHECK_EQ(off(*m, 1, 0), 0);
-    // Order of writes: power, lock, curve, core offset; then undo in reverse.
+    // Order of writes: power, lock, curve, memory offset; then undo in reverse.
     CHECK_EQ(m->writeLog.at(0), std::string("power 517500"));
     CHECK_EQ(m->writeLog.at(1), std::string("lock 1000,2800"));
     CHECK_EQ(m->writeLog.at(2), std::string("curve 1 point(s)"));
-    CHECK_EQ(m->writeLog.at(3), std::string("offset core p0 100"));
-    CHECK_EQ(m->writeLog.at(4), std::string("offset core p0 0"));
+    CHECK_EQ(m->writeLog.at(3), std::string("offset mem p0 2000"));
+    CHECK_EQ(m->writeLog.at(4), std::string("offset mem p0 0"));
     CHECK_EQ(m->writeLog.back(), std::string("power 575000"));
 }
 
@@ -406,7 +408,7 @@ TEST(lock_without_readback_is_flagged_unverified) {
 
 TEST(dry_run_never_writes) {
     auto m = mock();
-    std::string f = writeTemp("dry", R"({"nvtune_apply":1,"power":{"percent":90},"offsets":{"core_mhz":100},
+    std::string f = writeTemp("dry", R"({"nvtune_apply":1,"power":{"percent":90},"offsets":{"mem_mhz":500},
         "lock":{"min_mhz":1000,"max_mhz":2800},"curve":{"points":[{"voltage_uv":850000,"offset_khz":15000}]}})");
     std::vector<std::vector<std::string>> cmds = {
         {"--dry-run", "power", "--percent", "90"},
@@ -532,7 +534,7 @@ TEST(apply_file_full_example) {
         "nvtune_apply": 1,
         "comment": "UV profile",
         "power": {"mw": 500000},
-        "offsets": {"core_mhz": 0, "mem_nvml_mhz": 2000, "pstate": 0},
+        "offsets": {"mem_nvml_mhz": 2000, "pstate": 0},
         "lock": "release",
         "curve": {"reset_others": true, "points": [
             {"voltage_uv": 850000, "offset_khz": 15000},
@@ -547,6 +549,155 @@ TEST(apply_file_full_example) {
     CHECK_EQ(pointOffset(*m, 80), 15000);
     CHECK_EQ(pointOffset(*m, 81), 15000);
     CHECK_EQ(pointOffset(*m, 5), 0);
+    // Multi-step plans end with a cross-check of every step.
+    const Json& fc = r.out.get("final_check");
+    CHECK_EQ(fc.size(), r.out.get("steps").size());
+    for (size_t i = 0; i < fc.size(); ++i) CHECK_EQ(fc.at(i).get("status").asString(), std::string("ok"));
+}
+
+TEST(apply_file_ranges) {
+    auto m = mock();
+    std::string f = writeTemp("ranges", R"({"nvtune_apply":1,"curve":{"ranges":[
+        {"from_uv":800000,"to_uv":850000,"offset_khz":100000}]}})");
+    Run r = run(m, {"apply", f});
+    CHECK_EQ(r.code, 0);
+    CHECK_EQ(pointOffset(*m, 70), 100000);
+    CHECK_EQ(pointOffset(*m, 80), 100000);
+    CHECK_EQ(pointOffset(*m, 81), 77500);
+    CHECK_EQ(r.out.get("curve_auto_raised").size(), 4u);
+
+    auto m2 = mock();
+    CHECK_EQ(run(m2, {"apply", writeTemp("ranges_noraise", R"({"nvtune_apply":1,"curve":{"raise_above":false,"ranges":[
+        {"from_uv":800000,"to_uv":850000,"offset_khz":100000}]}})")}).code, 4);
+    CHECK_EQ(run(m2, {"apply", writeTemp("raise_only", R"({"nvtune_apply":1,"curve":{"raise_above":true,"points":[
+        {"index":1,"offset_khz":0}]}})")}).code, 2);
+    CHECK_EQ(run(m2, {"apply", writeTemp("range_missing", R"({"nvtune_apply":1,"curve":{"ranges":[
+        {"from_uv":800000,"offset_khz":100000}]}})")}).code, 2);
+    CHECK_EQ(run(m2, {"apply", writeTemp("range_reversed", R"({"nvtune_apply":1,"curve":{"ranges":[
+        {"from_uv":850000,"to_uv":800000,"offset_khz":100000}]}})")}).code, 2);
+    CHECK_EQ(m2->writeCount, 0);
+}
+
+// ---- global offset vs per-point offsets (feedback_01) -------------------------------------
+
+TEST(stacking_verdict_global_is_per_point_with_quantization) {
+    auto m = mock();
+    m->globalModel = MockBackend::GlobalModel::PerPoint;
+    m->quantize15 = true;
+    CHECK_EQ(run(m, {"offset", "--core", "850"}).code, 0);
+    CHECK_EQ(pointOffset(*m, 0), 850000);
+    Run r = run(m, {"curve", "get"});
+    CHECK_EQ(r.code, 0);
+    const Json& st = r.out.get("analysis").get("stacking");
+    CHECK_EQ(st.get("verdict").asString(), std::string("global_is_per_point"));
+    CHECK(st.get("residual_khz_min").asInt() < 0);  // quantization is visible ...
+    CHECK(st.get("residual_khz_min").asInt() > -15000);  // ... but within one bin
+    CHECK_EQ(st.get("points_offset_equals_global").asInt(), 127);
+
+    // Additive model with the same quantization is still recognised.
+    auto a = mock();
+    a->quantize15 = true;
+    off(*a, 0, 0) = 100;
+    r = run(a, {"curve", "get"});
+    CHECK_EQ(r.out.get("analysis").get("stacking").get("verdict").asString(), std::string("additive"));
+}
+
+TEST(core_offset_and_curve_in_one_request_rejected) {
+    auto m = mock();
+    std::string f = writeTemp("core_and_curve", R"({"nvtune_apply":1,"offsets":{"core_mhz":100},
+        "curve":{"points":[{"index":80,"offset_khz":15000}]}})");
+    Run r = run(m, {"apply", f});
+    CHECK_EQ(r.code, 4);
+    CHECK(r.out.get("error").get("message").asString().find("same request") != std::string::npos);
+    // Even a 0 core offset is refused next to non-zero curve edits.
+    f = writeTemp("core0_and_curve", R"({"nvtune_apply":1,"offsets":{"core_mhz":0},
+        "curve":{"points":[{"index":80,"offset_khz":15000}]}})");
+    CHECK_EQ(run(m, {"apply", f}).code, 4);
+    // Memory offset next to curve edits is fine.
+    f = writeTemp("mem_and_curve", R"({"nvtune_apply":1,"offsets":{"mem_mhz":500},
+        "curve":{"points":[{"index":80,"offset_khz":15000}]}})");
+    CHECK_EQ(run(m, {"apply", f}).code, 0);
+}
+
+TEST(reset_stock_with_global_stored_per_point) {
+    auto m = mock();
+    m->globalModel = MockBackend::GlobalModel::PerPoint;
+    CHECK_EQ(run(m, {"offset", "--core", "850"}).code, 0);
+    m->lockMax = 2950;
+    Run r = run(m, {"reset-stock", "--power-default"});
+    CHECK_EQ(r.code, 0);
+    CHECK(allCurveZero(*m));
+    CHECK_EQ(off(*m, 0, 0), 0);
+    CHECK(!m->lockMax.has_value());
+}
+
+TEST(final_check_catches_cross_step_interference) {
+    auto m = mock();
+    // A (hypothetical) driver where releasing the lock also drops the power limit.
+    int fired = 0;
+    m->onWrite = [&fired](MockBackend& b, const std::string& w) {
+        if (w == "lock reset" && fired++ == 0) b.power.currentMw = 450000;
+    };
+    m->lockMax = 2800;
+    std::string f = writeTemp("interfere", R"({"nvtune_apply":1,"power":{"percent":95},"lock":"release"})");
+    Run r = run(m, {"apply", f});
+    CHECK_EQ(r.code, 5);
+    const Json& d = r.out.get("error").get("detail");
+    CHECK_EQ(d.get("failed_step").asString(), std::string("power"));
+    CHECK(d.has("final_check"));
+    CHECK(d.get("rollback").get("ok").asBool());
+    CHECK_EQ(m->power.currentMw, 575000u);
+    CHECK_EQ(m->lockMax.value_or(0), 2800u);
+}
+
+// ---- voltage-range writes ----------------------------------------------------------------
+
+TEST(curve_range_write_raises_points_above) {
+    auto m = mock();
+    // 800000..850000 uV = indices 70..80; base step 22.5 MHz per point.
+    Run r = run(m, {"curve", "set", "--from-uv", "800000", "--to-uv", "850000", "--offset-khz", "100000"});
+    CHECK_EQ(r.code, 0);
+    CHECK_EQ(pointOffset(*m, 69), 0);
+    CHECK_EQ(pointOffset(*m, 70), 100000);
+    CHECK_EQ(pointOffset(*m, 80), 100000);
+    // Raised to the range top (2410 MHz): 81 -> +77.5, 84 -> +10, 85 already above.
+    CHECK_EQ(pointOffset(*m, 81), 77500);
+    CHECK_EQ(pointOffset(*m, 82), 55000);
+    CHECK_EQ(pointOffset(*m, 83), 32500);
+    CHECK_EQ(pointOffset(*m, 84), 10000);
+    CHECK_EQ(pointOffset(*m, 85), 0);
+    CHECK_EQ(r.out.get("curve_auto_raised").size(), 4u);
+    CHECK_EQ(m->writeCount, 1);
+    CHECK(hasWarningContaining(r, "raised"));
+    CHECK(run(m, {"curve", "get"}).out.get("analysis").get("monotonic").asBool());
+
+    // Dry run shows the same plan without writing.
+    auto d = mock();
+    r = run(d, {"--dry-run", "curve", "set", "--from-uv", "800000", "--to-uv", "850000", "--offset-khz", "100000"});
+    CHECK_EQ(r.code, 0);
+    CHECK_EQ(r.out.get("curve_auto_raised").size(), 4u);
+    CHECK_EQ(d->writeCount, 0);
+}
+
+TEST(curve_range_write_checks) {
+    auto m = mock();
+    auto set = [&](std::vector<std::string> extra) {
+        std::vector<std::string> a{"curve", "set"};
+        a.insert(a.end(), extra.begin(), extra.end());
+        return run(m, a).code;
+    };
+    // Without the fix-up the same request is non-monotonic.
+    CHECK_EQ(set({"--from-uv", "800000", "--to-uv", "850000", "--offset-khz", "100000", "--no-raise-above"}), 4);
+    CHECK_EQ(set({"--from-uv", "800000", "--to-uv", "850000", "--offset-khz", "1500000"}), 4);  // out of range
+    CHECK_EQ(set({"--from-uv", "300000", "--to-uv", "400000", "--offset-khz", "0"}), 4);        // no points
+    CHECK_EQ(set({"--from-uv", "800000", "--to-uv", "850000", "--offset-khz", "0", "--index", "75=0"}), 4);  // overlap
+    CHECK_EQ(set({"--from-uv", "800000", "--offset-khz", "0"}), 2);                              // incomplete
+    CHECK_EQ(set({"--from-uv", "850000", "--to-uv", "800000", "--offset-khz", "0"}), 2);         // reversed
+    CHECK_EQ(set({"--point", "850000=0", "--no-raise-above"}), 2);                               // flag needs a range
+    // A raise that would exceed the per-point range is refused, not truncated.
+    m->points[81].baseKhz = 1000000;  // artificial dip right above the range
+    CHECK_EQ(set({"--from-uv", "800000", "--to-uv", "850000", "--offset-khz", "100000"}), 4);
+    CHECK_EQ(m->writeCount, 0);
 }
 
 // ---- command line -----------------------------------------------------------------------------

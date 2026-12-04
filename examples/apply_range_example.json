@@ -1,0 +1,11 @@
+{
+  "nvtune_apply": 1,
+  "comment": "Segment scan step. Placeholders: validate on the target with --dry-run first. Do not combine with offsets.core_mhz in the same file.",
+  "curve": {
+    "reset_others": false,
+    "raise_above": true,
+    "ranges": [
+      { "from_uv": 850000, "to_uv": 900000, "offset_khz": 120000 }
+    ]
+  }
+}

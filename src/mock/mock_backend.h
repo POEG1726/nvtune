@@ -4,6 +4,7 @@
 // a write call fails, every write after the N-th fails, ...).
 #pragma once
 
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -39,18 +40,33 @@ public:
     };
     std::vector<MockPoint> points;  // index == position
     bool v3Layout = true;           // false: behave like status V1 (no base tuple)
-    bool globalOffsetStacks = true; // effective = base + point + global core offset
+    // How the NVML global core offset (P0) relates to the per-point offsets.
+    enum class GlobalModel {
+        Stacks,      // effective = base + point + global (two separate layers)
+        NotVisible,  // effective = base + point; global has no effect on the curve
+        PerPoint,    // the global offset IS the per-point offsets: setting it
+                     // writes every editable point (observed on 5090 / 617.42,
+                     // feedback_01). Effective = base + point.
+    };
+    GlobalModel globalModel = GlobalModel::Stacks;
+    // Emulates the target's frequency grid: effective frequencies are floored
+    // to 15 MHz steps with a 7 MHz phase (1027, 1822, 1897 ... MHz on 617.42).
+    bool quantize15 = false;
 
     // ---- failure injection -------------------------------------------------
     std::optional<int32_t> curveClampMaxKhz;   // driver silently clamps point offsets above this
     std::optional<uint32_t> powerClampMaxMw;   // driver silently clamps power limit above this
     std::optional<int> coreOffsetClampMaxMhz;  // driver silently clamps core offset above this
+    std::optional<int> memOffsetClampMaxMhz;   // same for the memory offset (NVML units)
     std::optional<int> lockStoreSkewMhz;       // driver stores lock max + skew
     bool failSetPower = false;
     bool failSetCurve = false;
     bool failSetOffset = false;
     bool failSetLock = false;
     std::optional<int> failWritesAfter;        // every write call after the N-th throws
+    // Called on every write (after logging, before the write takes effect);
+    // lets a test model side effects of one setting on another.
+    std::function<void(MockBackend&, const std::string&)> onWrite;
 
     // ---- observation -------------------------------------------------------
     int writeCount = 0;

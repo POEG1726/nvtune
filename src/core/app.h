@@ -11,7 +11,7 @@
 
 namespace nvtune {
 
-constexpr const char* kToolVersion = "0.1.0";
+constexpr const char* kToolVersion = "0.2.0";
 
 // mock == true when the user passed --mock.
 using BackendFactory = std::function<std::shared_ptr<IGpuBackend>(bool mock)>;

@@ -44,6 +44,7 @@ MockBackend::MockBackend() {
 void MockBackend::countWrite(const std::string& what) {
     ++writeCount;
     writeLog.push_back(what);
+    if (onWrite) onWrite(*this, what);
     if (failWritesAfter && writeCount > *failWritesAfter)
         throw driverError("mock: injected write failure (" + what + ")");
 }
@@ -69,7 +70,11 @@ void MockBackend::setClockOffset(ClockDomain d, int pstate, int mhz) {
     if (it == offsets.end()) throw driverError("mock: NVML_ERROR_NOT_SUPPORTED for this P-state");
     if (mhz < it->second.minMhz || mhz > it->second.maxMhz) throw driverError("mock: NVML_ERROR_INVALID_ARGUMENT");
     if (d == ClockDomain::Core && coreOffsetClampMaxMhz) mhz = std::min(mhz, *coreOffsetClampMaxMhz);
+    if (d == ClockDomain::Mem && memOffsetClampMaxMhz) mhz = std::min(mhz, *memOffsetClampMaxMhz);
     it->second.currentMhz = mhz;
+    if (d == ClockDomain::Core && pstate == 0 && globalModel == GlobalModel::PerPoint)
+        for (auto& p : points)
+            if (p.editable) p.offsetKhz = mhz * 1000;
 }
 
 LockState MockBackend::getLockState() {
@@ -103,7 +108,9 @@ VfCurve MockBackend::getCurve() {
     VfCurve c;
     c.statusLayout = v3Layout ? "status_v3" : "status_v1";
     c.baseSupported = v3Layout;
-    const int globalKhz = globalOffsetStacks ? offsets[{static_cast<int>(ClockDomain::Core), 0}].currentMhz * 1000 : 0;
+    const int globalKhz = globalModel == GlobalModel::Stacks
+                              ? offsets[{static_cast<int>(ClockDomain::Core), 0}].currentMhz * 1000
+                              : 0;
     for (size_t i = 0; i < points.size(); ++i) {
         const MockPoint& m = points[i];
         VfPoint p;
@@ -114,12 +121,15 @@ VfCurve MockBackend::getCurve() {
         p.voltageUv = m.voltageUv;
         p.offsetKhz = m.offsetKhz;
         int64_t eff = static_cast<int64_t>(m.baseKhz) + m.offsetKhz + globalKhz;
+        if (quantize15 && eff > 7000) eff = (eff - 7000) / 15000 * 15000 + 7000;
         p.freqKhz = static_cast<uint32_t>(std::max<int64_t>(eff, 0));
         if (v3Layout) {
             p.baseFreqKhz = m.baseKhz;
             p.baseVoltageUv = m.voltageUv;
-            p.tupleOffsetFreqKhz = m.offsetKhz + globalKhz;
-            p.tupleOffsetVoltageUv = 0;
+            // On 617.42 the "offset" tuple holds the effective (freq, voltage),
+            // not a delta (feedback_01); the mock mirrors that.
+            p.tupleOffsetFreqKhz = static_cast<int32_t>(p.freqKhz);
+            p.tupleOffsetVoltageUv = static_cast<int32_t>(m.voltageUv);
         }
         c.points.push_back(p);
     }

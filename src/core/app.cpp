@@ -19,10 +19,11 @@ namespace {
 const std::set<std::string> kValueOptions = {
     "--gpu", "--point-range-khz", "--point", "--index", "--core", "--mem", "--mem-nvml",
     "--pstate", "--percent", "--mw", "--power-percent", "--power-mw",
+    "--from-uv", "--to-uv", "--offset-khz",
 };
 const std::set<std::string> kFlagOptions = {
     "--dry-run", "--mock", "--allow-unsupported-device", "--allow-nonmonotonic",
-    "--release", "--default", "--power-default", "--help",
+    "--release", "--default", "--power-default", "--help", "--no-raise-above",
 };
 const std::set<std::string> kGlobalOptions = {
     "--dry-run", "--mock", "--gpu", "--allow-unsupported-device", "--point-range-khz",
@@ -161,6 +162,7 @@ Json usageJson() {
              "nvtune status                                # device, ranges, settings, live readings",
              "nvtune curve get                             # all V/F curve points",
              "nvtune curve set --point V_UV=OFFSET_KHZ[,...] [--index I=OFFSET_KHZ[,...]] [--allow-nonmonotonic]",
+             "nvtune curve set --from-uv V1 --to-uv V2 --offset-khz X [--no-raise-above]   # every point V1..V2; points above raised to stay monotonic",
              "nvtune curve reset                           # all point offsets -> 0",
              "nvtune offset [--core MHZ] [--mem MHZ | --mem-nvml MHZ] [--pstate N]   # --mem uses mVolt+ scale (NVML/2)",
              "nvtune lock --core MIN,MAX | --release",
@@ -246,10 +248,31 @@ AppResult runApp(const std::vector<std::string>& argv, const BackendFactory& fac
             allowOnly(a, command, {});
             isWrite = false;
         } else if (command == "curve set") {
-            allowOnly(a, command, {"--point", "--index", "--allow-nonmonotonic"});
+            allowOnly(a, command,
+                      {"--point", "--index", "--allow-nonmonotonic", "--from-uv", "--to-uv", "--offset-khz",
+                       "--no-raise-above"});
             addCurveEdits(plan, a, "--point", false);
             addCurveEdits(plan, a, "--index", true);
-            if (plan.curveEdits.empty()) throw usageError("curve set needs --point and/or --index");
+            int rangeOpts = (a.has("--from-uv") ? 1 : 0) + (a.has("--to-uv") ? 1 : 0) + (a.has("--offset-khz") ? 1 : 0);
+            if (rangeOpts != 0 && rangeOpts != 3)
+                throw usageError("a range write needs all of --from-uv, --to-uv and --offset-khz");
+            if (rangeOpts == 3) {
+                CurveRangeEdit r;
+                int64_t from = parseInt(a.one("--from-uv"), "--from-uv"), to = parseInt(a.one("--to-uv"), "--to-uv");
+                if (from <= 0 || from > 3000000 || to <= 0 || to > 3000000)
+                    throw usageError("--from-uv/--to-uv: voltage must be in uV (e.g. 850000)");
+                if (from > to) throw usageError("--from-uv is above --to-uv");
+                r.fromUv = static_cast<uint32_t>(from);
+                r.toUv = static_cast<uint32_t>(to);
+                r.offsetKhz = toI32(parseInt(a.one("--offset-khz"), "--offset-khz"), "--offset-khz");
+                plan.curveRanges.push_back(r);
+            }
+            if (a.flag("--no-raise-above")) {
+                if (plan.curveRanges.empty()) throw usageError("--no-raise-above only applies to a range write");
+                plan.raiseAbove = false;
+            }
+            if (plan.curveEdits.empty() && plan.curveRanges.empty())
+                throw usageError("curve set needs --point, --index and/or --from-uv/--to-uv/--offset-khz");
             plan.allowNonMonotonic = a.flag("--allow-nonmonotonic");
         } else if (command == "curve reset") {
             allowOnly(a, command, {});
