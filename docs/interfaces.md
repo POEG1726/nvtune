@@ -254,7 +254,7 @@ Select-String -Path src\win\*.cpp -Pattern '"nvml[A-Za-z]*(Set|Reset)[A-Za-z]*"|
 来源：调用方在目标机上用 nvtune 0.2.0（SHA-256 `4c2b24d6…baeb0`）在空载下跑了 target_validation.md 的写入步骤。以下我已对照日志复核。
 
 1. **写入方向**：`offset --core 100` 之后，127 个点都读到 `offset_khz=100000`，mVolt+ 也显示 +100。所以是 NVML 设全局偏移时由驱动写进每个点（§5 第 4 条的 (a)）。反过来不成立：区段写入和 `curve reset` 之后，NVML P0 仍读 100，要等 `offset --core 0` 才变回 0。**NVML 的全局读数只是“最近一次全局写入的值”**，不代表当前曲线。（原 §6 第 3 条）
-2. **点偏移的生效上限是 +1000 MHz**：用 `--point-range-khz` 放宽后，驱动接受 +1100 / +1500 / +2000 和 −1500 / −2000 / −2500，控制块原样读回。但生效频率只加到 +1000：点 0（base 180）写 +1500，freq 1177（+997）；点 70（base 1830）写 +1200，freq 2827（+997）。负向时的生效频率没有测。（原 §6 第 1 条正向部分）
+2. **点偏移的生效上限是 +1000 MHz**：用 `--point-range-khz` 放宽后，驱动接受 +1100 / +1500 / +2000 和 −1500 / −2000 / −2500，控制块原样读回。但生效频率只加到 +1000：点 0（base 180）写 +1500，freq 1177（+997）；点 70（base 1830）写 +1200，freq 2827（+997）。负向（0.2.1 复查，`log_021.jsonl`）：点 0 写 −1500，freq 7000 kHz（网格最低一档），生效偏移 −173 MHz，即负向被截在频率约等于 0 处，而不是截在某个固定的偏移值。（原 §6 第 1 条）
 3. **显存 2 倍关系成立**：mVolt+ 显示 +500，NVML 读到 1000，`mem_p0` 从 14001 变成 14501。（原 §6 第 9 条）
 4. 范围校验、单调性拒绝、同一请求里全局 + 曲线被拒、超范围 apply 被拒、dry-run 不写、`reset-stock`，都和模拟后端上的行为一致。
 
@@ -275,7 +275,7 @@ Select-String -Path src\win\*.cpp -Pattern '"nvml[A-Za-z]*(Set|Reset)[A-Za-z]*"|
 
 下面这些仍没有在目标机（RTX 5090 / 驱动 617.42 / VBIOS 98.02.2e.00.b1）上验证。代码按“可能不成立”处理，[target_validation.md](target_validation.md) 里有对应的验证步骤。
 
-1. **点偏移的负向生效下限。**（正向已确认：驱动存得下超过 +1000 的值，但生效封在 +1000，见 §5a 第 2 条。下面是原文。）点偏移本身的允许范围： 没有任何驱动接口报告逐点范围。Green Curve 的结论（`gpu-backend.md`“Per-point VF negative offset floor decoupling”一节）：NVML 和 Pstates20 都只给全局（标量）范围；在 Blackwell 上，驱动接受过 −2045 MHz 的点偏移，而全局下限是 −1000 MHz。正向上限没有资料。nvtune 默认把全局 P0 核心偏移范围当作点范围（与 LACT 一致，输出 `source: assumed_equal_to_nvml_core_offset_range_p0`），可以用 `--point-range-khz MIN,MAX` 显式放宽，以便在目标机上探测真实范围。由于全局即逐点（§5 第 4 条），“全局 + 点偏移总和是否截在 +1000”的问题变成“单个点偏移能否超过 +1000”。
+1. **点偏移范围在 BIOS override 之后是否跟着 NVML 范围变。**（617.42 默认状态下已确认：正向生效封在 +1000，负向截在频率约等于 0 处，见 §5a 第 2 条。nvtune 的默认点范围和写入前的警告都直接用 NVML 当前报告的范围，没有写死 ±1000；写入后的生效校验本身不用阈值。下面是原文。）点偏移本身的允许范围： 没有任何驱动接口报告逐点范围。Green Curve 的结论（`gpu-backend.md`“Per-point VF negative offset floor decoupling”一节）：NVML 和 Pstates20 都只给全局（标量）范围；在 Blackwell 上，驱动接受过 −2045 MHz 的点偏移，而全局下限是 −1000 MHz。正向上限没有资料。nvtune 默认把全局 P0 核心偏移范围当作点范围（与 LACT 一致，输出 `source: assumed_equal_to_nvml_core_offset_range_p0`），可以用 `--point-range-khz MIN,MAX` 显式放宽，以便在目标机上探测真实范围。由于全局即逐点（§5 第 4 条），“全局 + 点偏移总和是否截在 +1000”的问题变成“单个点偏移能否超过 +1000”。
 2. **点偏移的保存粒度。** 生效频率按 15 MHz 取整已确认（§5 第 3 条）；控制块里写入的任意 kHz 值是否原样读回未知。nvtune 读回后严格比对：驱动若改动了数值，就报 `readback_mismatch` 并撤回。这本身也是一种探测手段。
 3. ~~NVML 全局偏移与逐点偏移的写入方向。~~ 已确认，见 §5a 第 1 条：全局写入会改写每个点，逐点写入不会更新 NVML 读数。
 4. **私有曲线接口是否需要管理员权限才能读。** 目标机反馈是在管理员 SSH 下跑的，非管理员时的行为没测。Green Curve 的 README 要求在管理员权限下运行只读自检，“so the private VF surface is readable”。非管理员时读取若返回 `NVAPI_INVALID_USER_PRIVILEGE`，nvtune 报退出码 3。
